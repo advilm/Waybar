@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <ranges>
 #include <thread>
@@ -26,13 +28,19 @@ inline auto byteswap(uint32_t x) -> uint32_t {
 auto pack_and_write(Sock& sock, std::string&& buf) -> void {
   uint32_t len = buf.size();
   if constexpr (std::endian::native != std::endian::little) len = byteswap(len);
-  (void)write(sock.fd, &len, 4);
-  (void)write(sock.fd, buf.data(), buf.size());
+  (void)write(sock, &len, 4);
+  (void)write(sock, buf.data(), buf.size());
 }
 
 auto read_exact(Sock& sock, size_t n) -> std::string {
   auto buf = std::string(n, 0);
-  for (size_t i = 0; i < n;) i += read(sock.fd, &buf[i], n - i);
+  for (size_t i = 0; i < n;) {
+    auto r = read(sock, &buf[i], n - i);
+    if (r <= 0) {
+      throw std::runtime_error("Wayfire IPC: read failed");
+    }
+    i += static_cast<size_t>(r);
+  }
   return buf;
 }
 
@@ -53,6 +61,9 @@ auto State::Wset::locate_ws(const Json::Value& geo) -> Workspace& {
 }
 
 auto State::Wset::locate_ws(const Json::Value& geo) const -> const Workspace& {
+  if (!output.has_value()) {
+    throw std::runtime_error("Wayfire IPC: wset has no output assigned");
+  }
   const auto& out = output.value().get();
   auto [qx, rx] = std::div(geo["x"].asInt(), out.w);
   auto [qy, ry] = std::div(geo["y"].asInt(), out.h);
@@ -88,7 +99,10 @@ auto State::update_view(const Json::Value& view) -> void {
 
 auto IPC::get_instance() -> std::shared_ptr<IPC> {
   auto p = instance.lock();
-  if (!p) instance = p = std::shared_ptr<IPC>(new IPC);
+  if (!p) {
+    instance = p = std::shared_ptr<IPC>(new IPC);
+    p->start();
+  }
   return p;
 }
 
@@ -98,7 +112,7 @@ auto IPC::connect() -> Sock {
     throw std::runtime_error{"Wayfire IPC: ipc not available"};
   }
 
-  auto sock = socket(AF_UNIX, SOCK_STREAM, 0);
+  util::ScopedFd sock(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
   if (sock == -1) {
     throw std::runtime_error{"Wayfire IPC: socket() failed"};
   }
@@ -108,21 +122,22 @@ auto IPC::connect() -> Sock {
   addr.sun_path[sizeof(addr.sun_path) - 1] = 0;
 
   if (::connect(sock, (const sockaddr*)&addr, sizeof(addr)) == -1) {
-    close(sock);
     throw std::runtime_error{"Wayfire IPC: connect() failed"};
   }
 
-  return {sock};
+  return sock;
 }
 
 auto IPC::receive(Sock& sock) -> Json::Value {
-  auto len = *reinterpret_cast<uint32_t*>(read_exact(sock, 4).data());
+  auto len_buf = read_exact(sock, 4);
+  uint32_t len;
+  std::memcpy(&len, len_buf.data(), sizeof(len));
   if constexpr (std::endian::native != std::endian::little) len = byteswap(len);
   auto buf = read_exact(sock, len);
 
   Json::Value json;
   std::string err;
-  auto* reader = reader_builder.newCharReader();
+  auto reader = std::unique_ptr<Json::CharReader>(reader_builder.newCharReader());
   if (!reader->parse(&*buf.begin(), &*buf.end(), &json, &err)) {
     throw std::runtime_error{"Wayfire IPC: parse json failed: " + err};
   }
@@ -143,36 +158,56 @@ auto IPC::send(const std::string& method, Json::Value&& data) -> Json::Value {
   return res;
 }
 
-auto IPC::start() -> void {
-  spdlog::info("Wayfire IPC: starting");
-
-  // init state
+auto IPC::init_state() -> void {
   send("window-rules/list-outputs", {});
   send("window-rules/list-wsets", {});
   send("window-rules/list-views", {});
   send("window-rules/get-focused-view", {});
   send("window-rules/get-focused-output", {});
+}
 
-  std::thread([&] {
-    auto sock = connect();
+auto IPC::start() -> void {
+  spdlog::info("Wayfire IPC: starting");
 
-    {
-      Json::Value json;
-      json["method"] = "window-rules/events/watch";
+  init_state();
 
-      pack_and_write(sock, Json::writeString(writer_builder, json));
-      if (receive(sock)["result"] != "ok") {
-        spdlog::error(
-            "Wayfire IPC: method \"window-rules/events/watch\""
-            " have failed");
-        return;
+  std::thread([weak = weak_from_this()] {
+    // Wayfire drops a subscriber that does not drain its events fast enough. The IPC is only
+    // held while connected, so the thread ends at the next drop once the modules are gone.
+    for (bool reconnecting = false;; reconnecting = true) {
+      auto self = weak.lock();
+      if (!self) break;
+
+      try {
+        auto sock = connect();
+
+        {
+          Json::Value json;
+          json["method"] = "window-rules/events/watch";
+
+          pack_and_write(sock, Json::writeString(self->writer_builder, json));
+          if (self->receive(sock)["result"] != "ok") {
+            throw std::runtime_error{
+                "Wayfire IPC: method \"window-rules/events/watch\""
+                " have failed"};
+          }
+        }
+
+        // events were missed while disconnected
+        if (reconnecting) self->init_state();
+
+        while (auto json = self->receive(sock)) {
+          auto ev = json["event"].asString();
+          spdlog::debug("Wayfire IPC: received event \"{}\"", ev);
+          self->root_event_handler(ev, json);
+        }
+      } catch (const std::exception& e) {
+        spdlog::error("Wayfire IPC event thread: {}", e.what());
       }
-    }
 
-    while (auto json = receive(sock)) {
-      auto ev = json["event"].asString();
-      spdlog::debug("Wayfire IPC: received event \"{}\"", ev);
-      root_event_handler(ev, json);
+      self.reset();
+      spdlog::warn("Wayfire IPC: event stream closed, reconnecting");
+      std::this_thread::sleep_for(std::chrono::seconds(2));
     }
   }).detach();
 }
@@ -333,10 +368,13 @@ auto IPC::update_state_handler(const std::string& event, const Json::Value& data
 
   if (event == "output-wset-changed") {
     // data: { event, new-wset: wset.name, output: id, new-wset-data: wset, output-data: output }
-    auto& output = state.outputs.at(data["output-data"]["name"].asString());
-    auto wset_idx = data["new-wset-data"]["index"].asUInt();
-    state.wsets.at(wset_idx).output = output;
-    output.wset_idx = wset_idx;
+    try {
+	  auto& output = state.outputs.at(data["output-data"]["name"].asString());
+	  auto wset_idx = data["new-wset-data"]["index"].asUInt();
+	  state.wsets.at(wset_idx).output = output;
+	  output.wset_idx = wset_idx;
+	} catch (const std::exception&) {
+	} 
     return;
   }
 
@@ -386,6 +424,15 @@ auto IPC::update_state_handler(const std::string& event, const Json::Value& data
                                 .h = output_data["geometry"]["height"].asUInt(),
                                 .wset_idx = output_data["wset-index"].asUInt(),
                             });
+    }
+
+    // The wsets still point at the outputs destroyed above, and the state is unlocked before
+    // the list-wsets reply replaces them.
+    for (auto& [_, wset] : state.wsets) wset.output.reset();
+    for (auto& [_, output] : state.outputs) {
+      if (auto it = state.wsets.find(output.wset_idx); it != state.wsets.end()) {
+        it->second.output = output;
+      }
     }
     return;
   }

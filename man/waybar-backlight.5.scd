@@ -15,6 +15,11 @@ The *backlight* module displays the current backlight level.
 	default: 2 ++
 	The interval in which information gets polled.
 
+*device*: ++
+	typeof: string ++
+	The name of the preferred backlight device to display. If left empty, a device will be chosen automatically. ++
+	Both screen backlights (the udev *backlight* subsystem) and keyboard backlights (LEDs in the udev *leds* subsystem, e.g. *white:kbd_backlight*) are supported; name such an LED here to control it. When left empty, a screen backlight is always preferred for automatic selection.
+
 *format*: ++
 	typeof: string ++
 	default: {percent}% ++
@@ -74,17 +79,40 @@ The *backlight* module displays the current backlight level.
 
 *reverse-scrolling*: ++
 	typeof: bool ++
-	Option to reverse the scroll direction.
+	default: false ++
+	Option to reverse the scroll direction for devices other than a mouse (touchpad, trackpad, etc).
+
+*reverse-mouse-scrolling*: ++
+	typeof: bool ++
+	default: false ++
+	Option to reverse the scroll direction for mice.
 
 *scroll-step*: ++
 	typeof: float ++
 	default: 1.0 ++
 	The speed at which to change the brightness when scrolling.
+	Expressed in percentage points of the device's maximum brightness. Positive
+	steps are rounded to the nearest device unit (half units round up), with a
+	minimum of one unit and a maximum of the full brightness range. Zero,
+	negative, or non-finite steps disable scroll adjustment.
 
 *min-brightness*: ++
 	typeof: double ++
 	default: 0.0 ++
-	The minimum brightness of the backlight.
+	The minimum brightness when scrolling down, as a percentage of the device's
+	maximum brightness. Values are clamped to [0, 100]. The lower limit is the
+	smallest device value whose percentage is at least the configured minimum.
+	Scrolling down leaves a brightness already below this limit unchanged.
+	Non-finite values disable scroll adjustment.
+
+*tooltip*: ++
+	typeof: bool ++
+	default: true ++
+	Option to disable tooltip on hover.
+
+*tooltip-format*: ++
+	typeof: string ++
+	Text to be displayed in the tooltip.
 
 *menu*: ++
 	typeof: string ++
@@ -103,6 +131,16 @@ The *backlight* module displays the current backlight level.
 	typeof: bool ++
 	default: false ++
 	Enables this module to consume all left over space dynamically.
+
+# FORMAT REPLACEMENTS
+
+*{percent}*: The current brightness in percent.
+
+*{percent_exp}*: The current brightness in percent, adjusted with a power curve to better match perceived brightness.
+
+*{icon}*: The icon from *format-icons* chosen according to *{percent}*.
+
+*{icon_exp}*: The icon from *format-icons* chosen according to *{percent_exp}*.
 
 # EXAMPLE:
 

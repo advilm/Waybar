@@ -2,6 +2,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "util/string.hpp"
+
 namespace waybar::modules::hyprland {
 
 Submap::Submap(const std::string& id, const Bar& bar, const Json::Value& config)
@@ -11,16 +13,23 @@ Submap::Submap(const std::string& id, const Bar& bar, const Json::Value& config)
   label_.hide();
   ALabel::update();
 
-  // Displays widget immediately if always_on_ assuming default submap
-  // Needs an actual way to retrieve current submap on startup
-  if (always_on_) {
-    submap_ = default_submap_;
-    label_.get_style_context()->add_class(submap_);
+  if (config["icons"].isObject()) {
+    const Json::Value& icons = config["icons"];
+
+    for (const std::string& key : icons.getMemberNames()) {
+      const Json::Value& value = icons[key];
+
+      if (value.isString()) {
+        icons_[key] = value.asString();
+      }
+    }
   }
+
+  // get the active submap when open
+  initSubmap();
 
   // register for hyprland ipc
   m_ipc.registerForIPC("submap", this);
-  dp.emit();
 }
 
 Submap::~Submap() {
@@ -58,9 +67,10 @@ auto Submap::update() -> void {
   if (submap_.empty()) {
     event_box_.hide();
   } else {
-    label_.set_markup(fmt::format(fmt::runtime(format_), submap_));
+    label_.set_markup(
+        fmt::format(fmt::runtime(format_), fmt::arg("submap", submap_), fmt::arg("icon", icon_)));
     if (tooltipEnabled()) {
-      label_.set_tooltip_markup(submap_);
+      setTooltipMarkup(submap_);
     }
     event_box_.show();
   }
@@ -75,16 +85,55 @@ void Submap::onEvent(const std::string& ev) {
     return;
   }
 
-  auto submapName = ev.substr(ev.find_first_of('>') + 2);
-
-  submap_ = submapName;
-
-  if (submap_.empty() && always_on_) {
-    submap_ = default_submap_;
+  const auto separator = ev.find(">>");
+  if (separator == std::string::npos) {
+    spdlog::warn("hyprland submap received malformed event: {}", ev);
+    return;
   }
+  setSubmap(ev.substr(separator + 2));
 
   spdlog::debug("hyprland submap onevent with {}", submap_);
 
   dp.emit();
+}
+
+void Submap::onReconnect() {
+  std::lock_guard<std::mutex> lg(mutex_);
+  initSubmap();
+}
+
+void Submap::initSubmap() {
+  // Events only announce a change, so a module created inside a submap has to ask for it (#4736)
+  std::string name;
+  try {
+    name = trim(m_ipc.getSocket1Reply("submap"));
+  } catch (const std::exception& e) {
+    spdlog::warn("hyprland submap: could not read the active submap: {}", e.what());
+  }
+
+  // Not in a submap, or a Hyprland too old to know the request
+  if (name == "default" || name == "unknown request") {
+    name.clear();
+  }
+
+  setSubmap(name);
+
+  spdlog::debug("hyprland submap initSubmap found {}", submap_);
+
+  dp.emit();
+}
+
+void Submap::setSubmap(const std::string& name) {
+  submap_ = name;
+
+  if (!icons_[submap_].empty()) {
+    icon_ = icons_[submap_];
+  } else {
+    icon_ = "";
+  }
+
+  if (submap_.empty() && always_on_) {
+    submap_ = default_submap_;
+  }
 }
 }  // namespace waybar::modules::hyprland

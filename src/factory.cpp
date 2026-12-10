@@ -1,5 +1,8 @@
 #include "factory.hpp"
 
+#include <dlfcn.h>
+#include <fmt/format.h>
+
 #include "bar.hpp"
 
 #if defined(HAVE_CHRONO_TIMEZONES) || defined(HAVE_LIBDATE)
@@ -43,6 +46,18 @@
 #include "modules/niri/window.hpp"
 #include "modules/niri/workspaces.hpp"
 #endif
+#ifdef HAVE_MANGO
+#include "modules/mango/keymode.hpp"
+#include "modules/mango/language.hpp"
+#include "modules/mango/layout.hpp"
+#include "modules/mango/window.hpp"
+#include "modules/mango/workspaces.hpp"
+#endif
+#ifdef HAVE_UMBRIEL
+#include "modules/umbriel/layout.hpp"
+#include "modules/umbriel/window.hpp"
+#include "modules/umbriel/workspaces.hpp"
+#endif
 #ifdef HAVE_WAYFIRE
 #include "modules/wayfire/window.hpp"
 #include "modules/wayfire/workspaces.hpp"
@@ -53,6 +68,7 @@
 #if defined(HAVE_CPU_LINUX) || defined(HAVE_CPU_BSD)
 #include "modules/cpu.hpp"
 #include "modules/cpu_frequency.hpp"
+#include "modules/cpu_graph.hpp"
 #include "modules/cpu_usage.hpp"
 #include "modules/load.hpp"
 #endif
@@ -112,15 +128,37 @@
 #ifdef HAVE_SYSTEMD_MONITOR
 #include "modules/systemd_failed_units.hpp"
 #endif
-#ifdef HAVE_LIBGPS
-#include "modules/gps.hpp"
+#ifdef HAVE_LIBMM_GLIB
+#include "modules/wwan.hpp"
 #endif
-#include "modules/cava/cava_frontend.hpp"
 #include "modules/cffi.hpp"
 #include "modules/custom.hpp"
+#include "modules/custom_graph.hpp"
 #include "modules/image.hpp"
 #include "modules/temperature.hpp"
 #include "modules/user.hpp"
+
+#if defined(HAVE_LIBCAVA) || defined(HAVE_LIBGPS)
+// Modules with heavy optional dependencies live in their own shared object, so
+// packagers can ship them separately. Their undefined symbols (AModule, ALabel,
+// ...) resolve against the waybar executable, which is linked with
+// export_dynamic. The handle is never closed: the module code must outlive
+// every instance it creates.
+static waybar::AModule* loadModule(const char* file, const std::string& id,
+                                   const Json::Value& config) {
+  const std::string path = fmt::format("{}/{}", WAYBAR_MODULE_DIR, file);
+  void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (handle == nullptr) {
+    throw std::runtime_error(fmt::format("cannot load {}: {}", path, dlerror()));
+  }
+  using Create = waybar::AModule* (*)(const std::string&, const Json::Value&);
+  auto create = reinterpret_cast<Create>(dlsym(handle, "waybar_module_create"));
+  if (create == nullptr) {
+    throw std::runtime_error(fmt::format("cannot load {}: {}", path, dlerror()));
+  }
+  return create(id, config);
+}
+#endif
 
 waybar::Factory::Factory(const Bar& bar, const Json::Value& config) : bar_(bar), config_(config) {}
 
@@ -235,6 +273,34 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
       return new waybar::modules::niri::Workspaces(id, bar_, config_[name]);
     }
 #endif
+#ifdef HAVE_MANGO
+    if (ref == "mango/window") {
+      return new waybar::modules::mango::Window(id, bar_, config_[name]);
+    }
+    if (ref == "mango/workspaces") {
+      return new waybar::modules::mango::Workspaces(id, bar_, config_[name]);
+    }
+    if (ref == "mango/language") {
+      return new waybar::modules::mango::Language(id, bar_, config_[name]);
+    }
+    if (ref == "mango/keymode") {
+      return new waybar::modules::mango::Keymode(id, bar_, config_[name]);
+    }
+    if (ref == "mango/layout") {
+      return new waybar::modules::mango::Layout(id, bar_, config_[name]);
+    }
+#endif
+#ifdef HAVE_UMBRIEL
+    if (ref == "umbriel/window") {
+      return new waybar::modules::umbriel::Window(id, bar_, config_[name]);
+    }
+    if (ref == "umbriel/workspaces") {
+      return new waybar::modules::umbriel::Workspaces(id, bar_, config_[name]);
+    }
+    if (ref == "umbriel/layout") {
+      return new waybar::modules::umbriel::Layout(id, bar_, config_[name]);
+    }
+#endif
 #ifdef HAVE_WAYFIRE
     if (ref == "wayfire/window") {
       return new waybar::modules::wayfire::Window(id, bar_, config_[name]);
@@ -254,6 +320,9 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
 #if defined(HAVE_CPU_LINUX) || defined(HAVE_CPU_BSD)
     if (ref == "cpu") {
       return new waybar::modules::Cpu(id, config_[name]);
+    }
+    if (ref == "cpu_graph") {
+      return new waybar::modules::CpuGraph(id, config_[name]);
     }
 #if defined(HAVE_CPU_LINUX)
     if (ref == "cpu_frequency") {
@@ -343,9 +412,11 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
       return new waybar::modules::Wireplumber(id, config_[name]);
     }
 #endif
+#ifdef HAVE_LIBCAVA
     if (ref == "cava") {
-      return waybar::modules::cava::getModule(id, config_[name]);
+      return loadModule("waybar-cava.so", id, config_[name]);
     }
+#endif
 #ifdef HAVE_SYSTEMD_MONITOR
     if (ref == "systemd-failed-units") {
       return new waybar::modules::SystemdFailedUnits(id, config_[name]);
@@ -353,7 +424,12 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
 #endif
 #ifdef HAVE_LIBGPS
     if (ref == "gps") {
-      return new waybar::modules::Gps(id, config_[name]);
+      return loadModule("waybar-gps.so", id, config_[name]);
+    }
+#endif
+#ifdef HAVE_LIBMM_GLIB
+    if (ref == "wwan") {
+      return new waybar::modules::Wwan(id, config_[name]);
     }
 #endif
     if (ref == "temperature") {
@@ -361,6 +437,9 @@ waybar::AModule* waybar::Factory::makeModule(const std::string& name,
     }
     if (ref.compare(0, 7, "custom/") == 0 && ref.size() > 7) {
       return new waybar::modules::Custom(ref.substr(7), id, config_[name], bar_.output->name);
+    }
+    if (ref.compare(0, 13, "custom-graph/") == 0 && ref.size() > 13) {
+      return new waybar::modules::CustomGraph(ref.substr(13), id, config_[name], bar_.output->name);
     }
     if (ref.compare(0, 5, "cffi/") == 0 && ref.size() > 5) {
       return new waybar::modules::CFFI(ref.substr(5), id, config_[name]);

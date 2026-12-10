@@ -5,8 +5,13 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 
+#include "util/css_class.hpp"
 #include "util/scope_guard.hpp"
+#include "util/string.hpp"
+#include "util/utf8_string.hpp"
 
 extern "C" {
 #include <playerctl/playerctl.h>
@@ -30,12 +35,11 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
       dynamic_separator_(" - "),
       truncate_hours_(true),
       tooltip_len_limits_(false),
+      prefer_album_artist_(false),
+      hide_on_paused_(false),
       // this character is used in Gnome so it's fine to use it here
       ellipsis_("\u2026"),
-      player_("playerctld"),
-      manager(),
-      player(),
-      last_update_(std::chrono::system_clock::now() - interval_) {
+      player_("playerctld") {
   if (config_["format-playing"].isString()) {
     format_playing_ = config_["format-playing"].asString();
   }
@@ -67,6 +71,12 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
     if (config_["enable-tooltip-len-limits"].isBool()) {
       tooltip_len_limits_ = config["enable-tooltip-len-limits"].asBool();
     }
+    if (config_["prefer-album-artist"].isBool()) {
+      prefer_album_artist_ = config["prefer-album-artist"].asBool();
+    }
+  }
+  if (config_["hide-on-paused"].isBool()) {
+    hide_on_paused_ = config["hide-on-paused"].asBool();
   }
 
   if (config["artist-len"].isUInt()) {
@@ -109,6 +119,7 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
     player_ = config_["player"].asString();
   }
   if (config_["ignored-players"].isArray()) {
+    ignored_players_.reserve(config_["ignored-players"].size());
     for (const auto& item : config_["ignored-players"]) {
       if (item.isString()) {
         ignored_players_.push_back(item.asString());
@@ -116,8 +127,139 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
     }
   }
 
+  worker_ = std::make_shared<Worker>(dp, player_, ignored_players_, interval_);
+
+  // allow setting an interval count that triggers periodic refreshes
+  if (interval_.count() > 0) {
+    thread_ = [this] {
+      worker_->refresh();
+      thread_.sleep_for(interval_);
+    };
+  }
+
+  worker_->start();
+}
+
+Mpris::~Mpris() { worker_->stop(); }
+
+Mpris::Worker::Worker(util::CoalescingDispatcher& dp, std::string player_name,
+                      std::vector<std::string> ignored_players, std::chrono::milliseconds interval)
+    : player_(std::move(player_name)),
+      ignored_players_(std::move(ignored_players)),
+      interval_(interval),
+      context_(g_main_context_new()),
+      last_update_(std::chrono::system_clock::now() - interval_),
+      dp_(&dp) {}
+
+Mpris::Worker::~Worker() { g_main_context_unref(context_); }
+
+void Mpris::Worker::start() {
+  std::thread([self = shared_from_this()] { self->run(); }).detach();
+}
+
+// After this the thread no longer touches the dispatcher, which dies with the module.
+void Mpris::Worker::stop() {
+  {
+    std::lock_guard<std::mutex> lock(dp_mutex_);
+    dp_ = nullptr;
+  }
+  g_main_context_wakeup(context_);
+}
+
+void Mpris::Worker::refresh() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::system_clock::now();
+    if (now - last_update_ < interval_) return;
+    last_update_ = now;
+    refresh_ = true;
+  }
+  g_main_context_wakeup(context_);
+}
+
+void Mpris::Worker::perform(Action action) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    actions_.push_back(action);
+  }
+  g_main_context_wakeup(context_);
+}
+
+auto Mpris::Worker::getInfo() -> std::optional<PlayerInfo> {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return info_;
+}
+
+void Mpris::Worker::run() {
+  // The playerctl objects deliver their signals to the context that is thread-default when they
+  // are created.
+  g_main_context_push_thread_default(context_);
+  try {
+    connect();
+    while (handleRequests()) {
+      g_main_context_iteration(context_, TRUE);
+    }
+  } catch (const std::exception& e) {
+    spdlog::error("mpris: {}", e.what());
+  }
+  disconnect();
+  g_main_context_pop_thread_default(context_);
+}
+
+// Runs between two iterations of context_: a burst of player events costs one getPlayerInfo().
+bool Mpris::Worker::handleRequests() {
+  {
+    std::lock_guard<std::mutex> lock(dp_mutex_);
+    if (dp_ == nullptr) return false;
+  }
+  bool refresh;
+  std::vector<Action> actions;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    refresh = std::exchange(refresh_, false);
+    actions.swap(actions_);
+  }
+
+  for (auto action : actions) {
+    waybar::util::ScopeGuard fallback_deleter([this]() { dropFallbackPlayer(); });
+    try {
+      auto info = getPlayerInfo();
+      if (!info) continue;
+      GError* error = nullptr;
+      action(last_active_player_, &error);
+      if (error) {
+        spdlog::error("mpris[{}]: error running builtin on-click action: {}", info->name,
+                      error->message);
+        g_error_free(error);
+      }
+    } catch (const std::exception& e) {
+      spdlog::error("mpris: {}", e.what());
+    }
+  }
+
+  if (refresh) {
+    std::optional<PlayerInfo> info;
+    {
+      waybar::util::ScopeGuard fallback_deleter([this]() { dropFallbackPlayer(); });
+      try {
+        info = getPlayerInfo();
+      } catch (const std::exception& e) {
+        spdlog::error("mpris: {}", e.what());
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      info_ = std::move(info);
+    }
+    std::lock_guard<std::mutex> lock(dp_mutex_);
+    if (dp_ != nullptr) dp_->emit();
+  }
+  return true;
+}
+
+void Mpris::Worker::connect() {
   GError* error = nullptr;
-  waybar::util::ScopeGuard error_deleter([error]() {
+  waybar::util::ScopeGuard error_deleter([&error]() {
     if (error) {
       g_error_free(error);
     }
@@ -126,9 +268,6 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
   if (error) {
     throw std::runtime_error(fmt::format("unable to create MPRIS client: {}", error->message));
   }
-
-  g_object_connect(manager, "signal::name-appeared", G_CALLBACK(onPlayerNameAppeared), this, NULL);
-  g_object_connect(manager, "signal::name-vanished", G_CALLBACK(onPlayerNameVanished), this, NULL);
 
   if (player_ == "playerctld") {
     // use playerctld proxy
@@ -140,6 +279,9 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
 
   } else {
     GList* players = playerctl_list_players(&error);
+    waybar::util::ScopeGuard players_deleter([players]() {
+      g_list_free_full(players, reinterpret_cast<GDestroyNotify>(playerctl_player_name_free));
+    });
     if (error) {
       throw std::runtime_error(fmt::format("unable to list players: {}", error->message));
     }
@@ -158,28 +300,36 @@ Mpris::Mpris(const std::string& id, const Json::Value& config)
         fmt::format("unable to connect to player {}: {}", player_, error->message));
   }
 
+  g_object_connect(manager, "signal::name-appeared", G_CALLBACK(onPlayerNameAppeared), this, NULL);
+  g_object_connect(manager, "signal::name-vanished", G_CALLBACK(onPlayerNameVanished), this, NULL);
+
   if (player) {
     g_object_connect(player, "signal::play", G_CALLBACK(onPlayerPlay), this, "signal::pause",
                      G_CALLBACK(onPlayerPause), this, "signal::stop", G_CALLBACK(onPlayerStop),
-                     this, "signal::stop", G_CALLBACK(onPlayerStop), this, "signal::metadata",
-                     G_CALLBACK(onPlayerMetadata), this, NULL);
+                     this, "signal::metadata", G_CALLBACK(onPlayerMetadata), this, NULL);
   }
-
-  // allow setting an interval count that triggers periodic refreshes
-  if (interval_.count() > 0) {
-    thread_ = [this] {
-      dp.emit();
-      thread_.sleep_for(interval_);
-    };
-  }
-
-  // trigger initial update
-  dp.emit();
 }
 
-Mpris::~Mpris() {
-  if (manager != nullptr) g_object_unref(manager);
-  if (player != nullptr) g_object_unref(player);
+void Mpris::Worker::disconnect() {
+  if (vanished_release_ != nullptr) {
+    g_source_destroy(vanished_release_);
+    g_source_unref(vanished_release_);
+    vanished_release_ = nullptr;
+  }
+  if (manager != nullptr) {
+    g_signal_handlers_disconnect_by_data(manager, this);
+  }
+  if (player != nullptr) {
+    g_signal_handlers_disconnect_by_data(player, this);
+  }
+  // Free the players only once no event is ready, as releaseVanishedPlayer() does; their proxies
+  // then drop their D-Bus subscriptions from this context, hence the second flush.
+  while (g_main_context_iteration(context_, FALSE)) {
+  }
+  g_clear_object(&manager);
+  g_clear_object(&player);
+  while (g_main_context_iteration(context_, FALSE)) {
+  }
 }
 
 auto Mpris::getIconFromJson(const Json::Value& icons, const std::string& key) -> std::string {
@@ -193,69 +343,28 @@ auto Mpris::getIconFromJson(const Json::Value& icons, const std::string& key) ->
 // Wide characters count as two, zero-width characters count as zero
 // Modifies str in-place (unless width = std::string::npos)
 // Returns the total width of the string pre-truncating
-size_t utf8_truncate(std::string& str, size_t width = std::string::npos) {
-  if (str.length() == 0) return 0;
-
-  const gchar* trunc_end = nullptr;
-
-  size_t total_width = 0;
-
-  for (gchar *data = str.data(), *end = data + str.size(); data != nullptr;) {
-    gunichar c = g_utf8_get_char_validated(data, end - data);
-    if (c == -1U || c == -2U) {
-      // invalid unicode, treat string as ascii
-      if (width != std::string::npos && str.length() > width) str.resize(width);
-      return str.length();
-    } else if (g_unichar_iswide(c)) {
-      total_width += 2;
-    } else if (!g_unichar_iszerowidth(c) && c != 0xAD) {  // neither zero-width nor soft hyphen
-      total_width += 1;
-    }
-
-    data = g_utf8_find_next_char(data, end);
-    if (width != std::string::npos && total_width <= width && !g_unichar_isspace(c))
-      trunc_end = data;
-  }
-
-  if (trunc_end) str.resize(trunc_end - str.data());
-
-  return total_width;
-}
-
-size_t utf8_width(const std::string& str) { return utf8_truncate(const_cast<std::string&>(str)); }
-
-void truncate(std::string& s, const std::string& ellipsis, size_t max_len) {
-  if (max_len == 0) {
-    s.resize(0);
-    return;
-  }
-  size_t len = utf8_truncate(s, max_len);
-  if (len > max_len) {
-    size_t ellipsis_len = utf8_width(ellipsis);
-    if (max_len >= ellipsis_len) {
-      if (ellipsis_len) utf8_truncate(s, max_len - ellipsis_len);
-      s += ellipsis;
-    } else {
-      s.resize(0);
-    }
-  }
-}
 
 auto Mpris::getArtistStr(const PlayerInfo& info, bool truncated) -> std::string {
   auto artist = info.artist.value_or(std::string());
-  if (truncated && artist_len_ >= 0) truncate(artist, ellipsis_, artist_len_);
+  if (prefer_album_artist_) {
+    auto album_artist = info.album_artist.value_or(std::string());
+    if (!album_artist.empty()) {
+      artist = album_artist;
+    }
+  }
+  if (truncated && artist_len_ >= 0) waybar::util::utf8_truncate(artist, ellipsis_, artist_len_);
   return artist;
 }
 
 auto Mpris::getAlbumStr(const PlayerInfo& info, bool truncated) -> std::string {
   auto album = info.album.value_or(std::string());
-  if (truncated && album_len_ >= 0) truncate(album, ellipsis_, album_len_);
+  if (truncated && album_len_ >= 0) waybar::util::utf8_truncate(album, ellipsis_, album_len_);
   return album;
 }
 
 auto Mpris::getTitleStr(const PlayerInfo& info, bool truncated) -> std::string {
   auto title = info.title.value_or(std::string());
-  if (truncated && title_len_ >= 0) truncate(title, ellipsis_, title_len_);
+  if (truncated && title_len_ >= 0) waybar::util::utf8_truncate(title, ellipsis_, title_len_);
   return title;
 }
 
@@ -283,9 +392,9 @@ auto Mpris::getDynamicStr(const PlayerInfo& info, bool truncated, bool html) -> 
   // keep position format same as length format
   auto position = getPositionStr(info, truncated && truncate_hours_ && length.length() < 6);
 
-  size_t artistLen = utf8_width(artist);
-  size_t albumLen = utf8_width(album);
-  size_t titleLen = utf8_width(title);
+  size_t artistLen = waybar::util::utf8_width(artist);
+  size_t albumLen = waybar::util::utf8_width(album);
+  size_t titleLen = waybar::util::utf8_width(title);
   size_t lengthLen = length.length();
   size_t posLen = position.length();
 
@@ -304,7 +413,7 @@ auto Mpris::getDynamicStr(const PlayerInfo& info, bool truncated, bool html) -> 
     // Since the first element doesn't present a separator and we don't know a priori which one
     // it will be, we add a "virtual separatorLen" to the dynamicLen, since we are adding the
     // separatorLen to all the other lengths.
-    size_t separatorLen = utf8_width(dynamic_separator_);
+    size_t separatorLen = waybar::util::utf8_width(dynamic_separator_);
     size_t dynamicLen = dynamic_len_ + separatorLen;
     if (showArtist) artistLen += separatorLen;
     if (showAlbum) albumLen += separatorLen;
@@ -399,9 +508,9 @@ auto Mpris::getDynamicStr(const PlayerInfo& info, bool truncated, bool html) -> 
   return dynamic.str();
 }
 
-auto Mpris::onPlayerNameAppeared(PlayerctlPlayerManager* manager, PlayerctlPlayerName* player_name,
-                                 gpointer data) -> void {
-  auto* mpris = static_cast<Mpris*>(data);
+auto Mpris::Worker::onPlayerNameAppeared(PlayerctlPlayerManager* manager,
+                                         PlayerctlPlayerName* player_name, gpointer data) -> void {
+  auto* mpris = static_cast<Worker*>(data);
   if (!mpris) return;
 
   spdlog::debug("mpris: name-appeared callback: {}", player_name->name);
@@ -410,77 +519,129 @@ auto Mpris::onPlayerNameAppeared(PlayerctlPlayerManager* manager, PlayerctlPlaye
     return;
   }
 
+  // The followed player's proxy follows its bus name to the new owner by itself, and freeing it
+  // here while it reloads would let libplayerctl's handlers run on the freed player.
+  if (mpris->player != nullptr) {
+    mpris->refresh();
+    return;
+  }
   mpris->player = playerctl_player_new_from_name(player_name, nullptr);
   g_object_connect(mpris->player, "signal::play", G_CALLBACK(onPlayerPlay), mpris, "signal::pause",
                    G_CALLBACK(onPlayerPause), mpris, "signal::stop", G_CALLBACK(onPlayerStop),
-                   mpris, "signal::stop", G_CALLBACK(onPlayerStop), mpris, "signal::metadata",
-                   G_CALLBACK(onPlayerMetadata), mpris, NULL);
+                   mpris, "signal::metadata", G_CALLBACK(onPlayerMetadata), mpris, NULL);
 
-  mpris->dp.emit();
+  mpris->refresh();
 }
 
-auto Mpris::onPlayerNameVanished(PlayerctlPlayerManager* manager, PlayerctlPlayerName* player_name,
-                                 gpointer data) -> void {
-  auto* mpris = static_cast<Mpris*>(data);
+auto Mpris::Worker::onPlayerNameVanished(PlayerctlPlayerManager* manager,
+                                         PlayerctlPlayerName* player_name, gpointer data) -> void {
+  auto* mpris = static_cast<Worker*>(data);
   if (!mpris) return;
 
   spdlog::debug("mpris: name-vanished callback: {}", player_name->name);
 
   if (mpris->player_ == "playerctld") {
-    mpris->dp.emit();
-  } else if (mpris->player_ == player_name->name) {
-    mpris->player = nullptr;
-    mpris->event_box_.set_visible(false);
-    mpris->dp.emit();
+    mpris->refresh();
+  } else if (mpris->player_ == player_name->name && mpris->vanished_release_ == nullptr) {
+    mpris->vanished_release_ = g_idle_source_new();
+    g_source_set_callback(mpris->vanished_release_, releaseVanishedPlayer, mpris, nullptr);
+    g_source_attach(mpris->vanished_release_, mpris->context_);
   }
 }
 
-auto Mpris::onPlayerPlay(PlayerctlPlayer* player, gpointer data) -> void {
-  auto* mpris = static_cast<Mpris*>(data);
+// Runs once no D-Bus event is pending, so the player's proxy has no reload in flight and the
+// player can be freed; a name that came back in the meantime keeps its player.
+gboolean Mpris::Worker::releaseVanishedPlayer(gpointer data) {
+  auto* mpris = static_cast<Worker*>(data);
+  g_source_unref(mpris->vanished_release_);
+  mpris->vanished_release_ = nullptr;
+  if (mpris->player == nullptr) return G_SOURCE_REMOVE;
+
+  // Instances of a player share its name (vlc, vlc.instance2): instance and bus identify it.
+  gchar* instance = nullptr;
+  auto source = PLAYERCTL_SOURCE_NONE;
+  g_object_get(mpris->player, "player-instance", &instance, "source", &source, NULL);
+  GList* names = nullptr;  // owned by the manager
+  g_object_get(mpris->manager, "player-names", &names, NULL);
+  PlayerctlPlayerName* replacement = nullptr;
+  bool still_listed = false;
+  for (auto* l = names; l != nullptr; l = l->next) {
+    auto* pn = static_cast<PlayerctlPlayerName*>(l->data);
+    if (mpris->player_ != pn->name) continue;
+    if (g_strcmp0(pn->instance, instance) == 0 && pn->source == source) {
+      still_listed = true;
+      break;
+    }
+    if (replacement == nullptr) replacement = pn;
+  }
+  g_free(instance);
+  if (still_listed) return G_SOURCE_REMOVE;
+
+  g_signal_handlers_disconnect_by_data(mpris->player, mpris);
+  g_clear_object(&mpris->player);
+  if (replacement != nullptr) {
+    mpris->player = playerctl_player_new_from_name(replacement, nullptr);
+    if (mpris->player != nullptr) {
+      g_object_connect(mpris->player, "signal::play", G_CALLBACK(onPlayerPlay), mpris,
+                       "signal::pause", G_CALLBACK(onPlayerPause), mpris, "signal::stop",
+                       G_CALLBACK(onPlayerStop), mpris, "signal::metadata",
+                       G_CALLBACK(onPlayerMetadata), mpris, NULL);
+    }
+  }
+  mpris->refresh();
+  return G_SOURCE_REMOVE;
+}
+
+auto Mpris::Worker::onPlayerPlay(PlayerctlPlayer* player, gpointer data) -> void {
+  auto* mpris = static_cast<Worker*>(data);
   if (!mpris) return;
 
   spdlog::debug("mpris: player-play callback");
-  // update widget
-  mpris->dp.emit();
+  mpris->refresh();
 }
 
-auto Mpris::onPlayerPause(PlayerctlPlayer* player, gpointer data) -> void {
-  auto* mpris = static_cast<Mpris*>(data);
+auto Mpris::Worker::onPlayerPause(PlayerctlPlayer* player, gpointer data) -> void {
+  auto* mpris = static_cast<Worker*>(data);
   if (!mpris) return;
 
   spdlog::debug("mpris: player-pause callback");
-  // update widget
-  mpris->dp.emit();
+  mpris->refresh();
 }
 
-auto Mpris::onPlayerStop(PlayerctlPlayer* player, gpointer data) -> void {
-  auto* mpris = static_cast<Mpris*>(data);
+auto Mpris::Worker::onPlayerStop(PlayerctlPlayer* player, gpointer data) -> void {
+  auto* mpris = static_cast<Worker*>(data);
   if (!mpris) return;
 
   spdlog::debug("mpris: player-stop callback");
-
-  // hide widget
-  mpris->event_box_.set_visible(false);
-  // update widget
-  mpris->dp.emit();
+  mpris->refresh();
 }
 
-auto Mpris::onPlayerMetadata(PlayerctlPlayer* player, GVariant* metadata, gpointer data) -> void {
-  auto* mpris = static_cast<Mpris*>(data);
+auto Mpris::Worker::onPlayerMetadata(PlayerctlPlayer* player, GVariant* metadata, gpointer data)
+    -> void {
+  auto* mpris = static_cast<Worker*>(data);
   if (!mpris) return;
 
   spdlog::debug("mpris: player-metadata callback");
-  // update widget
-  mpris->dp.emit();
+  mpris->refresh();
 }
 
-auto Mpris::getPlayerInfo() -> std::optional<PlayerInfo> {
+// The fallback player must not outlive the request that created it: once the context runs, an
+// owner change makes its proxy reload, and libplayerctl never disconnects its handlers from that
+// proxy, so they would run on the freed player.
+void Mpris::Worker::dropFallbackPlayer() {
+  if (last_active_player_ != nullptr && last_active_player_ != player) {
+    g_object_unref(last_active_player_);
+  }
+  last_active_player_ = nullptr;
+}
+
+auto Mpris::Worker::getPlayerInfo() -> std::optional<PlayerInfo> {
   if (!player) {
     return std::nullopt;
   }
 
   GError* error = nullptr;
-  waybar::util::ScopeGuard error_deleter([error]() {
+  waybar::util::ScopeGuard error_deleter([&error]() {
     if (error) {
       g_error_free(error);
     }
@@ -488,29 +649,70 @@ auto Mpris::getPlayerInfo() -> std::optional<PlayerInfo> {
 
   char* player_status = nullptr;
   auto player_playback_status = PLAYERCTL_PLAYBACK_STATUS_STOPPED;
-  g_object_get(player, "status", &player_status, "playback-status", &player_playback_status, NULL);
 
   std::string player_name = player_;
   if (player_name == "playerctld") {
     GList* players = playerctl_list_players(&error);
+    waybar::util::ScopeGuard players_deleter([players]() {
+      g_list_free_full(players, reinterpret_cast<GDestroyNotify>(playerctl_player_name_free));
+    });
     if (error) {
       throw std::runtime_error(fmt::format("unable to list players: {}", error->message));
     }
     // > get the list of players [..] in order of activity
     // https://github.com/altdesktop/playerctl/blob/b19a71cb9dba635df68d271bd2b3f6a99336a223/playerctl/playerctl-common.c#L248-L249
-    players = g_list_first(players);
-    if (players)
-      player_name = static_cast<PlayerctlPlayerName*>(players->data)->name;
-    else
-      return std::nullopt;  // no players found, hide the widget
-  }
-
-  if (std::any_of(ignored_players_.begin(), ignored_players_.end(),
-                  [&](const std::string& pn) { return player_name == pn; })) {
+    PlayerctlPlayer* first_valid_player = nullptr;
+    std::string first_valid_name;
+    for (auto* p = g_list_first(players); p != nullptr; p = p->next) {
+      auto* pn = static_cast<PlayerctlPlayerName*>(p->data);
+      std::string name = pn->name;
+      if (std::any_of(ignored_players_.begin(), ignored_players_.end(),
+                      [&](const std::string& ignored) { return name == ignored; })) {
+        spdlog::warn("mpris[{}]: ignoring player update", name);
+        continue;
+      }
+      auto* tmp = playerctl_player_new_from_name(pn, &error);
+      if (error || !tmp) {
+        // Discard any error from this candidate so it doesn't leak into the next
+        // playerctl_player_new_from_name() call or the post-loop metadata calls, which
+        // assert that the passed GError is NULL (otherwise: GLib-CRITICAL / spurious errorexit).
+        g_clear_error(&error);
+        continue;
+      }
+      if (!first_valid_player) {
+        first_valid_player = tmp;
+        first_valid_name = name;
+      }
+      PlayerctlPlaybackStatus status;
+      g_object_get(tmp, "playback-status", &status, NULL);
+      if (status == PLAYERCTL_PLAYBACK_STATUS_PLAYING) {
+        if (tmp != first_valid_player) g_object_unref(first_valid_player);
+        last_active_player_ = tmp;
+        player_name = name;
+        break;
+      }
+      if (tmp != first_valid_player) g_object_unref(tmp);
+    }
+    if (!last_active_player_) {
+      if (!first_valid_player) return std::nullopt;
+      last_active_player_ = first_valid_player;
+      player_name = first_valid_name;
+    }
+  } else if (std::any_of(ignored_players_.begin(), ignored_players_.end(),
+                         [&](const std::string& pn) { return player_name == pn; })) {
     spdlog::warn("mpris[{}]: ignoring player update", player_name);
     return std::nullopt;
+  } else {
+    last_active_player_ = player;
   }
 
+  g_object_get(last_active_player_, "status", &player_status, "playback-status",
+               &player_playback_status, NULL);
+
+  if (!player_status) {
+    spdlog::error("mpris: failed to get player status");
+    return std::nullopt;
+  }
   // make status lowercase
   player_status[0] = std::tolower(player_status[0]);
 
@@ -520,32 +722,42 @@ auto Mpris::getPlayerInfo() -> std::optional<PlayerInfo> {
       .status_string = player_status,
       .artist = std::nullopt,
       .album = std::nullopt,
+      .album_artist = std::nullopt,
       .title = std::nullopt,
       .length = std::nullopt,
   };
+  g_free(player_status);
 
-  if (auto* artist_ = playerctl_player_get_artist(player, &error)) {
-    spdlog::debug("mpris[{}]: artist = {}", info.name, artist_);
-    info.artist = artist_;
-    g_free(artist_);
+if(auto* artist_ = playerctl_player_get_artist( last_active_player_, &error )) {
+    spdlog::debug( "mpris[{}]: artist = {}", info.name, artist_ );
+    info.artist = toSingleLine(artist_);
+    g_free( artist_ );
   }
-  if (error) goto errorexit;
+  if(error) goto errorexit;
 
-  if (auto* album_ = playerctl_player_get_album(player, &error)) {
-    spdlog::debug("mpris[{}]: album = {}", info.name, album_);
-    info.album = album_;
-    g_free(album_);
+  if(auto* album_artist_ = playerctl_player_print_metadata_prop( last_active_player_, "xesam:albumArtist", &error )) {
+    spdlog::debug( "mpris[{}]: albumArtist = {}", info.name, album_artist_ );
+    info.album_artist = toSingleLine(album_artist_);
+    g_free( album_artist_ );
   }
-  if (error) goto errorexit;
+  if(error) goto errorexit;
 
-  if (auto* title_ = playerctl_player_get_title(player, &error)) {
-    spdlog::debug("mpris[{}]: title = {}", info.name, title_);
-    info.title = title_;
-    g_free(title_);
+  if(auto* album_ = playerctl_player_get_album( last_active_player_, &error )) {
+    spdlog::debug( "mpris[{}]: album = {}", info.name, album_ );
+    info.album = toSingleLine(album_);
+    g_free( album_ );
   }
-  if (error) goto errorexit;
+  if(error) goto errorexit;
 
-  if (auto* length_ = playerctl_player_print_metadata_prop(player, "mpris:length", &error)) {
+  if(auto* title_ = playerctl_player_get_title( last_active_player_, &error )) {
+    spdlog::debug( "mpris[{}]: title = {}", info.name, title_ );
+    info.title = toSingleLine(title_);
+    g_free( title_ );
+  }
+  if(error) goto errorexit;
+
+  if (auto* length_ =
+          playerctl_player_print_metadata_prop(last_active_player_, "mpris:length", &error)) {
     spdlog::debug("mpris[{}]: mpris:length = {}", info.name, length_);
     auto len = std::chrono::microseconds(std::strtol(length_, nullptr, 10));
     auto len_h = std::chrono::duration_cast<std::chrono::hours>(len);
@@ -557,7 +769,7 @@ auto Mpris::getPlayerInfo() -> std::optional<PlayerInfo> {
   if (error) goto errorexit;
 
   {
-    auto position_ = playerctl_player_get_position(player, &error);
+    auto position_ = playerctl_player_get_position(last_active_player_, &error);
     if (error) {
       // it's fine to have an error here because not all players report a position
       g_error_free(error);
@@ -592,29 +804,21 @@ bool Mpris::handleToggle(GdkEventButton* const& e) {
     return false;
   }
 
-  auto info = getPlayerInfo();
-  if (!info) return false;
+  if (!worker_->getInfo()) return false;
 
   struct ButtonAction {
     guint button;
     const char* config_key;
-    std::function<void()> builtin_action;
+    Worker::Action builtin_action;
   };
-
-  GError* error = nullptr;
-  waybar::util::ScopeGuard error_deleter([&error]() {
-    if (error) {
-      g_error_free(error);
-    }
-  });
 
   // Command pattern: encapsulate each button's action
   const ButtonAction actions[] = {
-      {1, "on-click", [&]() { playerctl_player_play_pause(player, &error); }},
-      {2, "on-click-middle", [&]() { playerctl_player_previous(player, &error); }},
-      {3, "on-click-right", [&]() { playerctl_player_next(player, &error); }},
-      {8, "on-click-backward", [&]() { playerctl_player_previous(player, &error); }},
-      {9, "on-click-forward", [&]() { playerctl_player_next(player, &error); }},
+      {1, "on-click", playerctl_player_play_pause},
+      {2, "on-click-middle", playerctl_player_previous},
+      {3, "on-click-right", playerctl_player_next},
+      {8, "on-click-backward", playerctl_player_previous},
+      {9, "on-click-forward", playerctl_player_next},
   };
 
   for (const auto& action : actions) {
@@ -622,31 +826,27 @@ bool Mpris::handleToggle(GdkEventButton* const& e) {
       if (config_[action.config_key].isString()) {
         return ALabel::handleToggle(e);
       }
-      action.builtin_action();
+      worker_->perform(action.builtin_action);
       break;
     }
   }
 
-  if (error) {
-    spdlog::error("mpris[{}]: error running builtin on-click action: {}", (*info).name,
-                  error->message);
-    return false;
-  }
   return true;
 }
 
 auto Mpris::update() -> void {
-  const auto now = std::chrono::system_clock::now();
-  if (now - last_update_ < interval_) return;
-  last_update_ = now;
-
-  auto opt = getPlayerInfo();
+  auto opt = worker_->getInfo();
   if (!opt) {
     event_box_.set_visible(false);
     ALabel::update();
     return;
   }
-  auto info = *opt;
+  const auto& info = *opt;
+  if (hide_on_paused_ && info.status == PLAYERCTL_PLAYBACK_STATUS_PAUSED) {
+    event_box_.set_visible(false);
+    ALabel::update();
+    return;
+  }
 
   if (info.status == PLAYERCTL_PLAYBACK_STATUS_STOPPED) {
     spdlog::debug("mpris[{}]: player stopped, skipping update", info.name);
@@ -669,7 +869,7 @@ auto Mpris::update() -> void {
     label_.get_style_context()->remove_class(lastPlayer);
   }
   if (!label_.get_style_context()->has_class(info.name)) {
-    label_.get_style_context()->add_class(info.name);
+    waybar::util::try_add_class(label_.get_style_context(), info.name);
   }
   lastPlayer = info.name;
 
@@ -714,7 +914,7 @@ auto Mpris::update() -> void {
     if (label_format.empty()) {
       label_.hide();
     } else {
-      label_.set_markup(label_format);
+      setLabelMarkup(label_format);
       label_.show();
     }
   } catch (fmt::format_error const& e) {
@@ -724,17 +924,21 @@ auto Mpris::update() -> void {
   if (tooltipEnabled()) {
     try {
       auto tooltip_text = fmt::format(
-          fmt::runtime(tooltipstr), fmt::arg("player", info.name),
+          fmt::runtime(tooltipstr),
+          fmt::arg("player", std::string(Glib::Markup::escape_text(info.name))),
           fmt::arg("status", info.status_string),
-          fmt::arg("artist", getArtistStr(info, tooltip_len_limits_)),
-          fmt::arg("title", getTitleStr(info, tooltip_len_limits_)),
-          fmt::arg("album", getAlbumStr(info, tooltip_len_limits_)),
+          fmt::arg("artist",
+                   std::string(Glib::Markup::escape_text(getArtistStr(info, tooltip_len_limits_)))),
+          fmt::arg("title",
+                   std::string(Glib::Markup::escape_text(getTitleStr(info, tooltip_len_limits_)))),
+          fmt::arg("album",
+                   std::string(Glib::Markup::escape_text(getAlbumStr(info, tooltip_len_limits_)))),
           fmt::arg("length", tooltipLength), fmt::arg("position", tooltipPosition),
-          fmt::arg("dynamic", getDynamicStr(info, tooltip_len_limits_, false)),
+          fmt::arg("dynamic", getDynamicStr(info, tooltip_len_limits_, true)),
           fmt::arg("player_icon", getIconFromJson(config_["player-icons"], info.name)),
           fmt::arg("status_icon", getIconFromJson(config_["status-icons"], info.status_string)));
 
-      label_.set_tooltip_markup(tooltip_text);
+      setTooltipMarkup(tooltip_text);
     } catch (fmt::format_error const& e) {
       spdlog::warn("mpris: format error (tooltip): {}", e.what());
     }

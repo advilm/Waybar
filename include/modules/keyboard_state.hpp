@@ -26,6 +26,7 @@ class KeyboardState : public AModule {
 
  private:
   auto tryAddDevice(const std::string&) -> void;
+  auto releaseLibinput() -> void;
 
   Gtk::Box box_;
   Gtk::Label numlock_label_;
@@ -36,13 +37,15 @@ class KeyboardState : public AModule {
   std::string capslock_format_;
   std::string scrolllock_format_;
   const std::chrono::seconds interval_;
-  std::string icon_locked_;
-  std::string icon_unlocked_;
+  std::unordered_map<std::string, std::vector<std::string>> key_icon_states_;
   std::string devices_path_;
 
   struct libinput* libinput_;
   std::unordered_map<std::string, struct libinput_device*> libinput_devices_;
-  std::mutex devices_mutex_;  // protects libinput_devices_
+  std::mutex devices_mutex_;  // protects libinput_devices_ and libinput_ context (libinput is not
+                              // thread-safe)
+  // descriptors libinput has open and their last seen LEDs, protected by devices_mutex_
+  std::unordered_map<int, unsigned long> device_leds_;
   std::set<int> binding_keys;
 
   util::SleeperThread libinput_thread_, hotplug_thread_;

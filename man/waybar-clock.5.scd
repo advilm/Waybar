@@ -6,7 +6,16 @@ waybar - clock module
 
 # DESCRIPTION
 
-*clock* module displays current date and time
+*clock* module displays current date and time.
+
+There are two implementations:
+
+- *clock*: Full-featured implementation, including the calendar and timezone
+  support described below. Enabled at build time when either C++20 concepts
+  (\_\_cpp\_concepts >= 201907, gcc >= 13) are available, or the HowardHinnant date
+  library <https://github.com/HowardHinnant/date> is installed.
+- *simpleclock*: Fallback that provides date and time display only. Used when the
+  above build conditions are not met.
 
 # FILES
 
@@ -27,7 +36,8 @@ $XDG_CONFIG_HOME/waybar/config ++
 |[ *format*
 :[ string
 :[ *{:%H:%M}*
-:[ The format, how the date and time should be displayed. See format options below
+:[ The format, how the date and time should be displayed. See format options
+   below. Split the braces to insert literal text, e.g. *{0:%H}text{0:%M}*
 |[ *timezone*
 :[ string
 :[
@@ -42,9 +52,10 @@ $XDG_CONFIG_HOME/waybar/config ++
 |[ *timezone-tooltip-format*
 :[ string
 :[
-:[ Format to use for displaying timezones in the tooltip. When set, this allows showing
+:[ Format to use for the *{tz_list}* entries in the tooltip. When set, this allows showing
    timezone information (like timezone abbreviations) in the tooltip while keeping the
-   main display clean. Uses the same format options as *format*
+   main display clean. Uses the same format options as *format*. This only controls how
+   the entries are formatted; which timezones are listed is unaffected
 |[ *locale*
 :[ string
 :[
@@ -120,8 +131,9 @@ View all valid format options in *strftime(3)* or have a look https://en.cpprefe
 :[ Calendar view mode. Possible values: year|month
 |[ *mode-mon-col*
 :[ integer
-:[ 3
-:[ Relevant for *mode=year*. Count of months per row
+:[ 1
+:[ Relevant for *mode=year*. Count of months per row. Must be a divisor of 12
+   (one of 1, 2, 3, 4, 6, 12); an invalid value falls back to 3
 |[ *weeks-pos*
 :[ string
 :[
@@ -138,6 +150,18 @@ View all valid format options in *strftime(3)* or have a look https://en.cpprefe
 :[ When enabled, the calendar follows the ISO 8601 standard: weeks begin on
    Monday, and the first week of the year is numbered 1. The default week format is
    '{:%V}'.
+|[ *weeks-numbering*
+:[ string
+:[
+:[ Override the week number calculation method, independent of *iso8601* and
+   locale settings. Possible values: *iso* (ISO 8601, {:%V}), *monday*
+   (Monday-based, {:%W}), *sunday* (Sunday-based, {:%U}). When not set, the
+   method is derived from *iso8601* or the locale.
+|[ *first-day-of-week*
+:[ integer
+:[
+:[ The first day of the week, where 0 is Sunday and 6 is Saturday.
+   When not set, the first day of the week is determined by the locale settings.
 
 3. Addressed by *clock: calendar: format*
 [- *Option*
@@ -155,8 +179,9 @@ View all valid format options in *strftime(3)* or have a look https://en.cpprefe
 |[ *weeks*
 :[ string
 :[ *{:%U}*
-:[ Format is applied to week numbers. When weekday format is not provided then
-   is used default format: '{:%W}' when week starts with Monday, '{:%U}' otherwise
+:[ Format is applied to week numbers. The *{}* placeholder is replaced with the
+   format determined by *weeks-numbering* (if set), otherwise by *iso8601* or the
+   locale: '{:%V}' for ISO 8601, '{:%W}' when week starts with Monday, '{:%U}' otherwise
 |[ *weekdays*
 :[ string
 :[
@@ -180,11 +205,17 @@ View all valid format options in *strftime(3)* or have a look https://en.cpprefe
 :[ Switch to the next calendar month/year
 |[ *shift_down*
 :[ Switch to the previous calendar month/year
+|[ *shift_reset*
+:[ Reset the calendar shift back to the current month/year
+|[ *exec <cmd>*
+:[ Execute the specified command
 
 # FORMAT REPLACEMENTS
 
 - *{calendar}*: Current month calendar
-- *{tz_list}*: List of time in the rest timezones, if more than one timezone is set in the config
+- *{tz_list}*: List of time in the rest timezones, if more than one timezone is set in the
+  config. The timezone currently shown on the bar is never listed, nor is the local
+  timezone entry ("")
 - *{ordinal_date}*: The current day in (English) ordinal form, e.g. 21st
 
 # EXAMPLES
@@ -204,14 +235,15 @@ View all valid format options in *strftime(3)* or have a look https://en.cpprefe
 ```
 "clock": {
 	"format": "{:%H:%M}  ",
-	"format-alt": "{:%A, %B %d, %Y (%R)}  ",
+	"format-alt": "{:%A, %B %d, %Y (%R)} 󰃰 ",
 	"tooltip-format": "<tt><small>{calendar}</small></tt>",
 	"calendar": {
-		"mode"          : "year",
-		"mode-mon-col"  : 3,
-		"weeks-pos"     : "right",
-		"on-scroll"     : 1,
-		"on-click-right": "mode",
+		"mode"             : "year",
+		"mode-mon-col"     : 3,
+		"weeks-pos"        : "right",
+		"first-day-of-week": 1,
+		"on-scroll"        : 1,
+		"on-click-right"   : "mode",
 		"format": {
 			"months":     "<span color='#ffead3'><b>{}</b></span>",
 			"days":       "<span color='#ecc6d9'><b>{}</b></span>",
@@ -259,10 +291,37 @@ View all valid format options in *strftime(3)* or have a look https://en.cpprefe
 	"tooltip-format": "{tz_list}"
 }
 ```
+5. Simple calendar tooltip
 
+```
+"clock": {
+"format": "{:%H:%M}",
+"tooltip-format": "<tt>{calendar}</tt>",
+"calendar": {
+"format": {
+"today": "<span color='#ffcc66'><b>{}</b></span>"
+}
+}
+}
+```
 # STYLE
 
 - *#clock*
+
+If displaying seconds causes other modules to shift side to side, the cause is
+usually proportional-width digits. If your font supports it, add
+*font-feature-settings: "tnum";* to the *#clock* style (or wherever you set the bar
+font) to use fixed-width numbers.
+
+The following classes are used only inside the *{calendar}* tooltip. Their
+foreground *color* is read and applied to the corresponding calendar cells in
+the tooltip markup:
+
+- *.calendar-today*: The current day
+- *.calendar-days*: The day numbers
+- *.calendar-weeks*: The week numbers
+- *.calendar-weekdays*: The weekday header (Su, Mo, ...)
+- *.calendar-months*: The month header (January, February, ...)
 
 # Troubleshooting
 
@@ -271,6 +330,10 @@ name not valid error message try one of the following:
 
 - check if LC_TIME is set properly (glibc)
 - set locale to C in the config file (musl)
+
+When using *clock* instead of *simpleclock*, the locale defaults to *C* regardless
+of the locale settings. To override this, prepend *L* to the format string, e.g.
+*{:%a %m %d}* becomes *{:L%a %m %d}*.
 
 The locale option must be set for {calendar} to use the correct start-of-week, regardless of system locale.
 
@@ -287,7 +350,7 @@ Example of working config
 ```
 "clock": {
 	"format": "{:%H:%M}  ",
-	"format-alt": "{:%A, %B %d, %Y (%R)}  ",
+	"format-alt": "{:%A, %B %d, %Y (%R)} 󰃰 ",
 	"tooltip-format": "\n<span size='9pt' font='WenQuanYi Zen Hei Mono'>{calendar}</span>",
 	"calendar": {
 		"mode"          : "year",

@@ -27,9 +27,20 @@ Addressed by *temperature*
 	The path of the hwmon-directory of the device, e.g. */sys/devices/pci0000:00/0000:00:18.3/hwmon*. (Note that the subdirectory *hwmon/hwmon#*, where *#* is a number is not part of the path!) Has to be used together with *input-filename*.
 	This can also be an array of strings, for which, it just works like *hwmon-path*.
 
+*hwmon-name*: ++
+	typeof: string ++
+	Select a hwmon device by its name (from /sys/class/hwmon/\*/name), e.g. *amdgpu*.
+	Requires *input-filename* to be set.
+	Cannot be used together with *hwmon-path* or *hwmon-path-abs*.
+
 *input-filename*: ++
 	typeof: string ++
-	The temperature filename of your *hwmon-path-abs*, e.g. *temp1_input*
+	The temperature filename of your *hwmon-path-abs* (also used by *hwmon-by-name*), e.g. *temp1_input*
+
+*hwmon-by-name*: ++
+	typeof: string ++
+	The substring to search for in */sys/class/hwmon/hwmonX/name* (where hwmonX is any folder in */sys/class/hwmon/*).
+	Waybar will search for every directory in */sys/class/hwmon/* and uses the directory in which the *name* matches *hwmon-by-name*.
 
 *warning-threshold*: ++
 	typeof: integer ++
@@ -43,6 +54,12 @@ Addressed by *temperature*
 	typeof: integer or float ++
 	default: 10 ++
 	The interval in which the information gets polled.
+
+*disable-on-sleep*: ++
+	typeof: bool ++
+	default: false ++
+	Pause polling while the bar is unmapped from its output, e.g. when the output is disabled or disconnected, and resume once the bar is mapped again.
+	Turning an output off with DPMS does not necessarily unmap the bar: on Hyprland, for example, the bar stays mapped and polling continues while the display is powered off.
 
 *format-warning*: ++
 	typeof: string ++
@@ -145,6 +162,8 @@ Addressed by *temperature*
 
 *{temperatureK}*: Temperature in Kelvin.
 
+*{icon}*: Icon, as selected from *format-icons* based on the current temperature.
+
 # EXAMPLES
 
 ```
@@ -162,3 +181,24 @@ Addressed by *temperature*
 - *#temperature*
 - *#temperature.warning*
 - *#temperature.critical*
+
+# TROUBLESHOOTING
+
+## Finding your thermal zone
+
+To list all the thermal zone types, run:
+
+```
+for i in /sys/class/thermal/thermal_zone*; do echo "$i: $(<$i/type)"; done
+```
+
+## Finding an hwmon path
+
+If you do not have a thermal zone, use *sensors* to find the preferred
+temperature source, then run:
+
+```
+for i in /sys/class/hwmon/hwmon*/temp*_input; do echo "$(<$(dirname $i)/name): $(cat ${i%_*}_label 2>/dev/null || echo $(basename ${i%_*})) $(readlink -f $i)"; done
+```
+
+to find the path to the desired file, then set it in *hwmon-path*.

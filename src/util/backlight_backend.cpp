@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 
+#include "util/backlight_brightness.hpp"
 #include "util/udev_deleter.hpp"
 
 namespace {
@@ -73,31 +74,57 @@ static void upsert_device(std::vector<BacklightDevice>& devices, udev_device* de
   const char* actual = udev_device_get_sysattr_value(dev, actual_brightness_attr);
   const char* max = udev_device_get_sysattr_value(dev, "max_brightness");
   const char* power = udev_device_get_sysattr_value(dev, "bl_power");
+  const char* subsystem = udev_device_get_subsystem(dev);
 
   auto found = std::find_if(devices.begin(), devices.end(), [name](const BacklightDevice& device) {
     return device.name() == name;
   });
   if (found != devices.end()) {
     if (actual != nullptr) {
-      found->set_actual(std::stoi(actual));
+      try {
+        found->set_actual(std::stoi(actual));
+      } catch (const std::exception&) {
+      }
     }
     if (max != nullptr) {
-      found->set_max(std::stoi(max));
+      try {
+        found->set_max(std::stoi(max));
+      } catch (const std::exception&) {
+      }
     }
     if (power != nullptr) {
-      found->set_powered(std::stoi(power) == 0);
+      try {
+        found->set_powered(std::stoi(power) == 0);
+      } catch (const std::exception&) {
+      }
     }
   } else {
-    const int actual_int = actual == nullptr ? 0 : std::stoi(actual);
-    const int max_int = max == nullptr ? 0 : std::stoi(max);
-    const bool power_bool = power == nullptr ? true : std::stoi(power) == 0;
-    devices.emplace_back(name, actual_int, max_int, power_bool);
+    int actual_int = 0, max_int = 0;
+    bool power_bool = true;
+    try {
+      if (actual != nullptr) actual_int = std::stoi(actual);
+    } catch (const std::exception&) {
+    }
+    try {
+      if (max != nullptr) max_int = std::stoi(max);
+    } catch (const std::exception&) {
+    }
+    try {
+      if (power != nullptr) power_bool = std::stoi(power) == 0;
+    } catch (const std::exception&) {
+    }
+    devices.emplace_back(name, actual_int, max_int, power_bool,
+                         subsystem != nullptr ? subsystem : "backlight");
   }
 }
 
 static void enumerate_devices(std::vector<BacklightDevice>& devices, udev* udev) {
   std::unique_ptr<udev_enumerate, UdevEnumerateDeleter> enumerate{udev_enumerate_new(udev)};
   udev_enumerate_add_match_subsystem(enumerate.get(), "backlight");
+  // Also enumerate keyboard-backlight LEDs (e.g. "white:kbd_backlight"), which
+  // live in the "leds" subsystem but expose the same brightness/max_brightness
+  // attributes the read path uses.
+  udev_enumerate_add_match_subsystem(enumerate.get(), "leds");
   udev_enumerate_scan_devices(enumerate.get());
   udev_list_entry* enum_devices = udev_enumerate_get_list_entry(enumerate.get());
   udev_list_entry* dev_list_entry;
@@ -109,10 +136,17 @@ static void enumerate_devices(std::vector<BacklightDevice>& devices, udev* udev)
   }
 }
 
-BacklightDevice::BacklightDevice(std::string name, int actual, int max, bool powered)
-    : name_(std::move(name)), actual_(actual), max_(max), powered_(powered) {}
+BacklightDevice::BacklightDevice(std::string name, int actual, int max, bool powered,
+                                 std::string subsystem)
+    : name_(std::move(name)),
+      actual_(actual),
+      max_(max),
+      powered_(powered),
+      subsystem_(std::move(subsystem)) {}
 
 std::string BacklightDevice::name() const { return name_; }
+
+std::string BacklightDevice::subsystem() const { return subsystem_; }
 
 int BacklightDevice::get_actual() const { return actual_; }
 
@@ -150,6 +184,11 @@ BacklightBackend::BacklightBackend(std::chrono::milliseconds interval,
 #endif
 
   udev_thread_ = [this] {
+    // SleeperThread::stop() cancels this thread. Let the cancel act only while it blocks in
+    // epoll_wait() below: anywhere else it can land in a destructor on the way out (close() in
+    // ~FileDescriptor, udev_monitor_unref()/udev_unref()), and unwinding out of a noexcept
+    // destructor calls std::terminate.
+    CancellationGuard cancel_lock;
     std::unique_ptr<udev, UdevDeleter> udev{udev_new()};
     check_nn(udev.get(), "Udev new failed");
 
@@ -157,6 +196,10 @@ BacklightBackend::BacklightBackend(std::chrono::milliseconds interval,
         udev_monitor_new_from_netlink(udev.get(), "udev")};
     check_nn(mon.get(), "udev monitor new failed");
     check_gte(udev_monitor_filter_add_match_subsystem_devtype(mon.get(), "backlight", nullptr), 0,
+              "udev failed to add monitor filter: ");
+    // Also monitor the "leds" subsystem so keyboard-backlight changes are
+    // reflected live, mirroring the enumeration above.
+    check_gte(udev_monitor_filter_add_match_subsystem_devtype(mon.get(), "leds", nullptr), 0,
               "udev failed to add monitor filter: ");
     udev_monitor_enable_receiving(mon.get());
 
@@ -173,8 +216,10 @@ BacklightBackend::BacklightBackend(std::chrono::milliseconds interval,
     epoll_event events[EPOLL_MAX_EVENTS];
 
     while (udev_thread_.isRunning()) {
+      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, nullptr);
       const int event_count =
           epoll_wait(epoll_fd.get(), events, EPOLL_MAX_EVENTS, this->polling_interval_.count());
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
       if (!udev_thread_.isRunning()) {
         break;
       }
@@ -193,9 +238,21 @@ BacklightBackend::BacklightBackend(std::chrono::milliseconds interval,
         upsert_device(devices, dev.get());
       }
 
-      // Refresh state if timed out
+      // Refresh state if timed out. Only re-read the sysfs attributes of the
+      // devices we already track instead of re-enumerating the whole udev tree
+      // (udev_enumerate_scan_devices), which walks all of /sys/class/backlight
+      // and /sys/class/leds and floods the filesystem with open/close syscalls
+      // on every polling tick (#5020). Device add/remove is already delivered
+      // by the udev monitor above, so a periodic full re-scan is redundant.
       if (event_count == 0) {
-        enumerate_devices(devices, udev.get());
+        for (const auto& device : devices) {
+          std::unique_ptr<udev_device, UdevDeviceDeleter> dev{
+              udev_device_new_from_subsystem_sysname(udev.get(), device.subsystem().c_str(),
+                                                     device.name().c_str())};
+          if (dev) {
+            upsert_device(devices, dev.get());
+          }
+        }
       }
       {
         std::scoped_lock<std::mutex> lock(udev_thread_mutex_);
@@ -215,9 +272,22 @@ const BacklightDevice* BacklightBackend::best_device(const std::vector<Backlight
     return &(*found);
   }
 
-  const auto max = std::max_element(
-      devices.begin(), devices.end(),
-      [](const BacklightDevice& l, const BacklightDevice& r) { return l.get_max() < r.get_max(); });
+  // No device was explicitly configured (or the configured name did not match).
+  // Automatic selection must keep preferring a screen backlight (the "backlight"
+  // subsystem) so that a keyboard-backlight LED, now that the "leds" subsystem is
+  // also enumerated, is never accidentally picked as the default. Only fall back
+  // to other subsystems (e.g. "leds") when no "backlight" device exists at all.
+  const auto max = std::max_element(devices.begin(), devices.end(),
+                                    [](const BacklightDevice& l, const BacklightDevice& r) {
+                                      const bool l_backlight = l.subsystem() == "backlight";
+                                      const bool r_backlight = r.subsystem() == "backlight";
+                                      if (l_backlight != r_backlight) {
+                                        // Rank any non-backlight device below every backlight
+                                        // device.
+                                        return r_backlight;
+                                      }
+                                      return l.get_max() < r.get_max();
+                                    });
 
   return max == devices.end() ? nullptr : &(*max);
 }
@@ -240,31 +310,34 @@ void BacklightBackend::set_scaled_brightness(const std::string& preferred_device
   if (best != nullptr) {
     const auto max = best->get_max();
     const auto abs_val = static_cast<int>(std::round(brightness * max / 100.0F));
-    set_brightness_internal(best->name(), abs_val, best->get_max());
+    set_brightness_internal(best->name(), abs_val, best->get_max(), best->subsystem());
   }
 }
 
 void BacklightBackend::set_brightness(const std::string& preferred_device, ChangeType change_type,
-                                      double step) {
+                                      double step, double minimum) {
   GET_BEST_DEVICE(best, (*this), preferred_device);
 
   if (best != nullptr) {
-    const auto max = best->get_max();
-
-    const auto abs_step = static_cast<int>(round(step * max / 100.0F));
-
-    const int new_brightness = change_type == ChangeType::Increase ? best->get_actual() + abs_step
-                                                                   : best->get_actual() - abs_step;
-    set_brightness_internal(best->name(), new_brightness, max);
+    scroll_brightness(best->get_actual(), best->get_max(), change_type == ChangeType::Increase,
+                      step, minimum, [&](int target) {
+                        set_brightness_internal(best->name(), target, best->get_max(),
+                                                best->subsystem());
+                      });
   }
 }
 
 void BacklightBackend::set_brightness_internal(const std::string& device_name, int brightness,
-                                               int max_brightness) {
+                                               int max_brightness, const std::string& subsystem) {
+  if (!login_proxy_) {
+    spdlog::error("Login proxy not available, cannot set brightness");
+    return;
+  }
+
   brightness = std::clamp(brightness, 0, max_brightness);
 
   auto call_args = Glib::VariantContainerBase(
-      g_variant_new("(ssu)", "backlight", device_name.c_str(), brightness));
+      g_variant_new("(ssu)", subsystem.c_str(), device_name.c_str(), brightness));
 
   login_proxy_->call_sync("SetBrightness", call_args);
 }
@@ -273,6 +346,7 @@ int BacklightBackend::get_scaled_brightness(const std::string& preferred_device)
   GET_BEST_DEVICE(best, (*this), preferred_device);
 
   if (best != nullptr) {
+    if (best->get_max() == 0) return 0;
     return static_cast<int>(std::round(best->get_actual() * 100.0F / best->get_max()));
   }
 

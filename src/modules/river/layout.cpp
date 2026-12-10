@@ -108,6 +108,8 @@ Layout::Layout(const std::string& id, const waybar::Bar& bar, const Json::Value&
   struct wl_registry* registry = wl_display_get_registry(display);
   wl_registry_add_listener(registry, &registry_listener_impl, this);
   wl_display_roundtrip(display);
+  // The listener points at this module and must not fire for globals announced after it is gone
+  wl_registry_destroy(registry);
 
   output_ = gdk_wayland_monitor_get_wl_output(bar_.output->monitor->gobj());
 
@@ -118,6 +120,7 @@ Layout::Layout(const std::string& id, const waybar::Bar& bar, const Json::Value&
 
   if (!seat_) {
     spdlog::error("wl_seat not advertised");
+    return;
   }
 
   label_.hide();
@@ -150,7 +153,9 @@ void Layout::handle_name(const char* name) {
     }
 
     label_.get_style_context()->add_class(name);
-    label_.set_markup(fmt::format(fmt::runtime(format_), Glib::Markup::escape_text(name).raw()));
+    label_.set_markup(fmt::format(fmt::runtime(format_),
+                                  fmt::arg("layout", Glib::Markup::escape_text(name).raw()),
+                                  fmt::arg("icon", getIcon(0, name))));
     label_.show();
   }
   name_ = name;

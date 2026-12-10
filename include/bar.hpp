@@ -17,6 +17,10 @@
 #include "util/kill_signal.hpp"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
+#ifdef HAVE_BAR_BLUR
+struct ext_background_effect_surface_v1;
+#endif
+
 namespace waybar {
 
 class Factory;
@@ -24,6 +28,8 @@ struct waybar_output {
   Glib::RefPtr<Gdk::Monitor> monitor;
   std::string name;
   std::string identifier;
+  int32_t width;
+  int32_t height;
 
   std::unique_ptr<struct zxdg_output_v1, decltype(&zxdg_output_v1_destroy)> xdg_output = {
       nullptr, &zxdg_output_v1_destroy};
@@ -55,6 +61,22 @@ class BarIpcClient;
 }
 #endif  // HAVE_SWAY
 
+// Never asks for more than its output: GDK cannot create a surface past 32767 pixels, and
+// module text would otherwise set the size. Content that does not fit is clipped.
+class BarWindow : public Gtk::Window {
+ public:
+  explicit BarWindow(const Glib::RefPtr<Gdk::Monitor>& monitor);
+
+ protected:
+  void get_preferred_width_vfunc(int& minimum, int& natural) const override;
+  void get_preferred_height_vfunc(int& minimum, int& natural) const override;
+  void get_preferred_width_for_height_vfunc(int height, int& minimum, int& natural) const override;
+  void get_preferred_height_for_width_vfunc(int width, int& minimum, int& natural) const override;
+
+ private:
+  Glib::RefPtr<Gdk::Monitor> monitor_;
+};
+
 class Bar : public sigc::trackable {
  public:
   using bar_mode_map = std::map<std::string, struct bar_mode>;
@@ -75,11 +97,19 @@ class Bar : public sigc::trackable {
   util::KillSignalAction getOnSigusr1Action();
   util::KillSignalAction getOnSigusr2Action();
 
+  void toggleSuspend(bool suspend);
+
+#ifdef HAVE_BAR_BLUR
+  // Re-applies the blur region; called after a CSS reload since the bar's
+  // border-radius may have changed without a resize event.
+  void updateBlurRegion();
+#endif
+
   struct waybar_output* output;
   Json::Value config;
   struct wl_surface* surface;
   bool visible = true;
-  Gtk::Window window;
+  BarWindow window;
   Gtk::Orientation orientation = Gtk::ORIENTATION_HORIZONTAL;
   Gtk::PositionType position = Gtk::POS_TOP;
 
@@ -91,7 +121,7 @@ class Bar : public sigc::trackable {
 #endif
 
  private:
-  void onMap(GdkEventAny*);
+  void onMap();
   auto setupWidgets() -> void;
   void getModules(const Factory&, const std::string&, waybar::Group*);
   void setupAltFormatKeyForModule(const std::string& module_name);
@@ -99,9 +129,13 @@ class Bar : public sigc::trackable {
   void setMode(const bar_mode&);
   void setPassThrough(bool passthrough);
   void setPosition(Gtk::PositionType position);
+  void forceLayerCommit();
   void onConfigure(GdkEventConfigure* ev);
   void configureGlobalOffset(int width, int height);
   void onOutputGeometryChanged();
+#ifdef HAVE_BAR_BLUR
+  void setupBackgroundBlur();
+#endif
 
   /* Copy initial set of modes to allow customization */
   bar_mode_map configured_modes = PRESET_MODES;
@@ -109,7 +143,13 @@ class Bar : public sigc::trackable {
 
   struct bar_margins margins_;
   uint32_t width_, height_;
+  /* Scale of the last buffer GTK painted for this window (0: nothing painted yet) */
+  int painted_scale_ = 0;
   bool passthrough_;
+#ifdef HAVE_BAR_BLUR
+  bool blur_enabled_ = false;
+  struct ext_background_effect_surface_v1* background_effect_surface_ = nullptr;
+#endif
 
   Gtk::Box left_;
   Gtk::Box center_;
@@ -126,6 +166,10 @@ class Bar : public sigc::trackable {
 
   waybar::util::KillSignalAction onSigusr1 = util::SIGNALACTION_DEFAULT_SIGUSR1;
   waybar::util::KillSignalAction onSigusr2 = util::SIGNALACTION_DEFAULT_SIGUSR2;
+
+  /* Disconnected in ~Bar before the modules are destroyed (#5182). */
+  sigc::connection map_conn_;
+  sigc::connection unmap_conn_;
 };
 
 }  // namespace waybar

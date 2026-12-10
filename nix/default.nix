@@ -6,13 +6,13 @@
 }:
 let
   libcava = rec {
-    version = "0.10.7-beta";
+    # NOTE: Needs to match libcava.wrap, which expects the source in subprojects/cava-<rev>.
+    rev = "8d6e963db9cd29c2b3b5a5df1e46bb65c410f9cc";
     src = pkgs.fetchFromGitHub {
       owner = "LukashonakV";
       repo = "cava";
-      # NOTE: Needs to match the cava.wrap
-      tag = "v${version}";
-      hash = "sha256-IX1B375gTwVDRjpRfwKGuzTAZOV2pgDWzUd4bW2cTDU=";
+      inherit rev;
+      hash = "sha256-tWY3D3sEVFDHJjO/enCu0lEobM1CF4vupavOHgIslnA=";
     };
   };
 in
@@ -36,11 +36,12 @@ waybar.overrideAttrs (oldAttrs: {
     ++ [
       pkgs.wireplumber
       pkgs.gpsd
+      pkgs.modemmanager
     ];
 
   postUnpack = ''
     pushd "$sourceRoot"
-    cp -R --no-preserve=mode,ownership ${libcava.src} subprojects/cava-${libcava.version}
+    cp -R --no-preserve=mode,ownership ${libcava.src} subprojects/cava-${libcava.rev}
     patchShebangs .
     popd
   '';

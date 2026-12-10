@@ -1,6 +1,6 @@
 project(
     'waybar', 'cpp', 'c',
-    version: '0.15.0',
+    version: '0.16.0',
     license: 'MIT',
     meson_version: '>= 0.59.0',
     default_options : [
@@ -17,7 +17,17 @@ cpp_link_args = []
 
 if get_option('libcxx')
     cpp_args += ['-stdlib=libc++']
-    cpp_link_args += ['-stdlib=libc++', '-lc++abi']
+    cpp_link_args += ['-stdlib=libc++']
+    # glibc's pthread_cancel dlopens libgcc_s.so.1 and forces the unwind through
+    # that unwinder, while libc++abi's personality routine resolves the _Unwind_*
+    # accessors through the global scope, where LLVM libunwind wins. The two read
+    # each other's unwind context as their own, so cancelling a thread
+    # (SleeperThread::stop) segfaults. Pull libgcc_s into DT_NEEDED ahead of
+    # libc++abi/libunwind so every _Unwind_* symbol resolves to one unwinder.
+    if compiler.has_link_argument('-lgcc_s')
+        cpp_link_args += ['-Wl,--push-state,--no-as-needed', '-lgcc_s', '-Wl,--pop-state']
+    endif
+    cpp_link_args += ['-lc++abi']
 endif
 
 if compiler.has_link_argument('-lc++fs')
@@ -74,6 +84,7 @@ wayland_client = dependency('wayland-client')
 wayland_cursor = dependency('wayland-cursor')
 wayland_protos = dependency('wayland-protocols')
 gtkmm = dependency('gtkmm-3.0', version : ['>=3.22.0'])
+giomm = dependency('giomm-2.4', version : ['>=2.4.0'])
 dbusmenu_gtk = dependency('dbusmenu-gtk3-0.4', required: get_option('dbusmenu-gtk'))
 giounix = dependency('gio-unix-2.0')
 jsoncpp = dependency('jsoncpp', version : ['>=1.9.2'], fallback : ['jsoncpp', 'jsoncpp_dep'])
@@ -94,6 +105,7 @@ xkbregistry = dependency('xkbregistry')
 libjack = dependency('jack', required: get_option('jack'))
 libwireplumber = dependency('wireplumber-0.5', required: get_option('wireplumber'))
 libgps = dependency('libgps', required: get_option('gps'))
+libmm_glib = dependency('mm-glib', required: get_option('wwan'))
 
 libsndio = compiler.find_library('sndio', required: get_option('sndio'))
 if libsndio.found()
@@ -111,6 +123,10 @@ gtk_layer_shell = dependency('gtk-layer-shell-0', version: ['>=0.9.0'],
         default_options: ['introspection=false', 'vapi=false'],
         fallback: ['gtk-layer-shell', 'gtk_layer_shell'])
 systemd = dependency('systemd', required: get_option('systemd'))
+libsystemd = dependency('libsystemd', required: get_option('systemd'))
+if libsystemd.found()
+    add_project_arguments('-DHAVE_LIBSYSTEMD', language: 'cpp')
+endif
 
 cpp_lib_chrono = compiler.compute_int('__cpp_lib_chrono', prefix : '#include <chrono>')
 have_chrono_timezones = cpp_lib_chrono >= 201611
@@ -159,11 +175,13 @@ endif
 
 src_files = files(
     'src/factory.cpp',
+    'src/AGraph.cpp',
     'src/AModule.cpp',
     'src/ALabel.cpp',
     'src/AIconLabel.cpp',
     'src/AAppIconLabel.cpp',
     'src/modules/custom.cpp',
+    'src/modules/custom_graph.cpp',
     'src/modules/disk.cpp',
     'src/modules/idle_inhibitor.cpp',
     'src/modules/image.cpp',
@@ -177,15 +195,18 @@ src_files = files(
     'src/config.cpp',
     'src/group.cpp',
     'src/util/portal.cpp',
-    'src/util/enum.cpp',
     'src/util/prepare_for_sleep.cpp',
     'src/util/ustring_clen.cpp',
     'src/util/sanitize_str.cpp',
     'src/util/rewrite_string.cpp',
+    'src/util/hosts_check.cpp',
     'src/util/gtk_icon.cpp',
     'src/util/icon_loader.cpp',
     'src/util/regex_collection.cpp',
-    'src/util/css_reload_helper.cpp'
+    'src/util/css_reload_helper.cpp',
+    'src/util/transform_8bit_to_rgba.cpp',
+    'src/util/utf8_string.cpp',
+    'src/util/command_line_stream.cpp'
 )
 
 man_files = files(
@@ -196,6 +217,7 @@ man_files = files(
     'man/waybar-states.5.scd',
     'man/waybar-menu.5.scd',
     'man/waybar-temperature.5.scd',
+    'man/waybar-user.5.scd',
 )
 
 inc_dirs = ['include']
@@ -209,6 +231,7 @@ if is_linux
         'src/modules/bluetooth.cpp',
         'src/modules/cffi.cpp',
         'src/modules/cpu.cpp',
+        'src/modules/cpu_graph.cpp',
         'src/modules/cpu_frequency/common.cpp',
         'src/modules/cpu_frequency/linux.cpp',
         'src/modules/cpu_usage/common.cpp',
@@ -233,6 +256,7 @@ elif is_dragonfly or is_freebsd or is_netbsd or is_openbsd
     src_files += files(
         'src/modules/cffi.cpp',
         'src/modules/cpu.cpp',
+        'src/modules/cpu_graph.cpp',
         'src/modules/cpu_frequency/bsd.cpp',
         'src/modules/cpu_frequency/common.cpp',
         'src/modules/cpu_usage/bsd.cpp',
@@ -321,6 +345,7 @@ if true
         'src/modules/hyprland/window.cpp',
         'src/modules/hyprland/windowcount.cpp',
         'src/modules/hyprland/workspace.cpp',
+        'src/modules/hyprland/workspace_identity.cpp',
         'src/modules/hyprland/workspaces.cpp',
         'src/modules/hyprland/windowcreationpayload.cpp',
     )
@@ -340,6 +365,7 @@ if get_option('niri')
         'src/modules/niri/taskbar.cpp',
         'src/modules/niri/window.cpp',
         'src/modules/niri/workspaces.cpp',
+        'src/modules/niri/workspace.cpp',
     )
     man_files += files(
         'man/waybar-niri-language.5.scd',
@@ -348,12 +374,55 @@ if get_option('niri')
     )
 endif
 
+if get_option('mango')
+    add_project_arguments('-DHAVE_MANGO', language: 'cpp')
+    src_files += files(
+        'src/modules/mango/backend.cpp',
+        'src/modules/mango/language.cpp',
+        'src/modules/mango/keymode.cpp',
+        'src/modules/mango/window.cpp',
+        'src/modules/mango/workspaces.cpp',
+        'src/modules/mango/layout.cpp'
+    )
+    man_files += files(
+        'man/waybar-mango-language.5.scd',
+        'man/waybar-mango-keymode.5.scd',
+        'man/waybar-mango-window.5.scd',
+        'man/waybar-mango-workspaces.5.scd',
+        'man/waybar-mango-layout.5.scd'
+    )
+endif
+
+if get_option('umbriel')
+    add_project_arguments('-DHAVE_UMBRIEL', language: 'cpp')
+    src_files += files(
+        'src/modules/umbriel/backend.cpp',
+        'src/modules/umbriel/layout.cpp',
+        'src/modules/umbriel/window.cpp',
+        'src/modules/umbriel/workspace.cpp',
+        'src/modules/umbriel/workspaces.cpp',
+    )
+    man_files += files(
+        'man/waybar-umbriel-layout.5.scd',
+        'man/waybar-umbriel-window.5.scd',
+        'man/waybar-umbriel-workspaces.5.scd',
+    )
+endif
+
+if wayland_protos.version().version_compare('>=1.41')
+    # Bar-level blur-behind support (ext-background-effect-v1)
+    add_project_arguments('-DHAVE_BAR_BLUR', language: 'cpp')
+endif
 if true
     add_project_arguments('-DHAVE_WAYFIRE', language: 'cpp')
     src_files += files(
         'src/modules/wayfire/backend.cpp',
         'src/modules/wayfire/window.cpp',
         'src/modules/wayfire/workspaces.cpp',
+    )
+    man_files += files(
+        'man/waybar-wayfire-window.5.scd',
+        'man/waybar-wayfire-workspaces.5.scd',
     )
 endif
 
@@ -363,7 +432,7 @@ endif
 
 if libnl.found() and libnlgen.found()
     add_project_arguments('-DHAVE_LIBNL', language: 'cpp')
-    src_files += files('src/modules/network.cpp')
+    src_files += files('src/modules/network.cpp', 'src/util/netlink.cpp')
     man_files += files('man/waybar-network.5.scd')
 endif
 
@@ -393,6 +462,7 @@ if pipewire.found()
         'src/modules/privacy/privacy_item.cpp',
         'src/util/pipewire/pipewire_backend.cpp',
         'src/util/pipewire/privacy_node_info.cpp',
+        'src/util/geoclue_backend.cpp',
     )
     man_files += files('man/waybar-privacy.5.scd')
 endif
@@ -499,29 +569,71 @@ else
 endif
 
 cava = dependency('libcava',
-                  version : '>=0.10.7',
+                  version : '>=1.0.0',
                   required: get_option('cava'),
                   fallback : ['libcava', 'cava_dep'],
                   not_found_message: 'cava is not found. Building waybar without cava')
 
-eproxy = dependency('epoxy', required: false)
+epoxy = dependency('epoxy', required: false)
+
+# cava and gps are built as loadable modules so their libraries stay optional
+# at runtime: packagers can ship them in separate packages.
+module_dir = prefix / get_option('libdir') / 'waybar'
+module_deps = [fmt, spdlog, sigcpp, jsoncpp, gtkmm]
+libdl = compiler.find_library('dl', required: false)
+add_project_arguments('-DWAYBAR_MODULE_DIR="@0@"'.format(module_dir), language: 'cpp')
 
 if cava.found()
    add_project_arguments('-DHAVE_LIBCAVA', language: 'cpp')
-   src_files += files('src/modules/cava/cavaRaw.cpp',
-                      'src/modules/cava/cava_backend.cpp')
+   cava_src_files = files('src/modules/cava/cavaRaw.cpp',
+                          'src/modules/cava/cava_backend.cpp',
+                          'src/modules/cava/cava_frontend.cpp')
+   cava_deps = [cava]
    man_files += files('man/waybar-cava.5.scd')
 
-   if eproxy.found()
+   if epoxy.found()
       add_project_arguments('-DHAVE_LIBCAVAGLSL', language: 'cpp')
-      src_files += files('src/modules/cava/cavaGLSL.cpp')
+      cava_src_files += files('src/modules/cava/cavaGLSL.cpp')
+      cava_deps += epoxy
+   endif
+   # The backend checks the audio server is reachable before libcava's input uses it.
+   if pipewire.found()
+      cava_deps += pipewire
+   endif
+   if libpulse.found()
+      cava_deps += libpulse
    endif
 endif
 
 if libgps.found()
    add_project_arguments('-DHAVE_LIBGPS', language: 'cpp')
-   src_files += files('src/modules/gps.cpp')
    man_files += files('man/waybar-gps.5.scd')
+endif
+
+if libmm_glib.found()
+   add_project_arguments('-DHAVE_LIBMM_GLIB', language: 'cpp')
+   src_files += files('src/modules/wwan.cpp')
+   man_files += files('man/waybar-wwan.5.scd')
+endif
+
+# Declared after every add_project_arguments() call: meson rejects those once a
+# target exists.
+if cava.found()
+   shared_module('waybar-cava', cava_src_files,
+                 name_prefix: '',
+                 dependencies: [module_deps, cava_deps],
+                 include_directories: inc_dirs,
+                 install: true,
+                 install_dir: module_dir)
+endif
+
+if libgps.found()
+   shared_module('waybar-gps', files('src/modules/gps.cpp'),
+                 name_prefix: '',
+                 dependencies: [module_deps, libgps],
+                 include_directories: inc_dirs,
+                 install: true,
+                 install_dir: module_dir)
 endif
 
 subdir('protocol')
@@ -542,6 +654,7 @@ executable(
         jsoncpp,
         wayland_cursor,
         gtkmm,
+        giomm,
         dbusmenu_gtk,
         giounix,
         libinput,
@@ -550,6 +663,7 @@ executable(
         upower_glib,
         pipewire,
         playerctl,
+        libsystemd,
         libpulse,
         libjack,
         libwireplumber,
@@ -561,12 +675,12 @@ executable(
         gtk_layer_shell,
         libsndio,
         tz_dep,
-		xkbregistry,
-        cava,
-        eproxy,
-        libgps
+        xkbregistry,
+        libmm_glib,
+        libdl
     ],
     include_directories: inc_dirs,
+    export_dynamic: true,
     install: true,
 )
 

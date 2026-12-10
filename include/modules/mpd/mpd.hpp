@@ -4,7 +4,9 @@
 #include <mpd/client.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #include "ALabel.hpp"
@@ -14,6 +16,10 @@ namespace waybar::modules {
 
 class MPD : public ALabel {
   friend class detail::Context;
+
+  // libmpdclient blocks until the server replies, so the state machine runs on this context,
+  // iterated by thread_. Declared before context_, which arms its first timer on it.
+  const Glib::RefPtr<Glib::MainContext> main_context_{Glib::MainContext::create()};
 
   // State machine
   detail::Context context_{this};
@@ -28,15 +34,23 @@ class MPD : public ALabel {
 
   unsigned timeout_;
 
+  unsigned playing_interval_;
+
+  // Written by thread_ with mutex_ held; the GUI side reads them under mutex_.
   detail::unique_connection connection_;
 
   detail::unique_status status_;
   mpd_state state_;
   detail::unique_song song_;
+  std::string ellipsis_;
+
+  std::mutex mutex_;
+  std::atomic<bool> running_ = true;
+  std::thread thread_;
 
  public:
   MPD(const std::string&, const Json::Value&);
-  virtual ~MPD() noexcept = default;
+  virtual ~MPD() noexcept;
   auto update() -> void override;
 
  private:
@@ -44,7 +58,11 @@ class MPD : public ALabel {
   std::string getFilename() const;
   void setLabel();
   std::string getStateIcon() const;
-  std::string getOptionIcon(std::string optionName, bool activated) const;
+  std::string getOptionIcon(const std::string& optionName, bool activated) const;
+  std::string getArtistStr(bool truncated) const;
+  std::string getAlbumArtistStr(bool truncated) const;
+  std::string getAlbumStr(bool truncated) const;
+  std::string getTitleStr(bool truncated) const;
 
   // GUI-side methods
   bool handlePlayPause(GdkEventButton* const&);
@@ -52,13 +70,14 @@ class MPD : public ALabel {
 
   // MPD-side, Non-GUI methods.
   void tryConnect();
+  void disconnect();
   void checkErrors(mpd_connection* conn);
   void fetchState();
-  void queryMPD();
 
   inline bool stopped() const { return connection_ && state_ == MPD_STATE_STOP; }
   inline bool playing() const { return connection_ && state_ == MPD_STATE_PLAY; }
   inline bool paused() const { return connection_ && state_ == MPD_STATE_PAUSE; }
+  inline unsigned playing_interval() const { return playing_interval_; }
 };
 
 #if !defined(MPD_NOINLINE)

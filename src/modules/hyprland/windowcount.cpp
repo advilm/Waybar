@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "modules/hyprland/backend.hpp"
+#include "modules/hyprland/workspace_identity.hpp"
 
 namespace waybar::modules::hyprland {
 
@@ -19,7 +20,6 @@ WindowCount::WindowCount(const std::string& id, const Bar& bar, const Json::Valu
 
   queryActiveWorkspace();
   update();
-  dp.emit();
 
   // register for hyprland ipc
   m_ipc.registerForIPC("fullscreen", this);
@@ -79,25 +79,34 @@ auto WindowCount::getActiveWorkspace(const std::string& monitorName) -> Workspac
   const auto monitors = m_ipc.getSocket1JsonReply("monitors");
   if (monitors.isArray()) {
     auto monitor = std::ranges::find_if(
-        monitors, [&](Json::Value monitor) { return monitor["name"] == monitorName; });
+        monitors, [&](const Json::Value& monitor) { return monitor["name"] == monitorName; });
     if (monitor == std::end(monitors)) {
       spdlog::warn("Monitor not found: {}", monitorName);
       return Workspace{
-          .id = -1,
+          .address = "",
           .windows = 0,
           .hasfullscreen = false,
       };
     }
-    const int id = (*monitor)["activeWorkspace"]["id"].asInt();
+    const auto active = parseWorkspaceIdentity((*monitor)["activeWorkspace"]);
+    if (!active.has_value()) {
+      return Workspace{
+          .address = "",
+          .windows = 0,
+          .hasfullscreen = false,
+      };
+    }
 
     const auto workspaces = m_ipc.getSocket1JsonReply("workspaces");
     if (workspaces.isArray()) {
-      auto workspace = std::ranges::find_if(
-          workspaces, [&](Json::Value workspace) { return workspace["id"] == id; });
+      auto workspace = std::ranges::find_if(workspaces, [&](const Json::Value& workspace) {
+        const auto identity = parseWorkspaceIdentity(workspace);
+        return identity.has_value() && identity->address == active->address;
+      });
       if (workspace == std::end(workspaces)) {
-        spdlog::warn("No workspace with id {}", id);
+        spdlog::warn("No workspace with address {}", active->address);
         return Workspace{
-            .id = -1,
+            .address = "",
             .windows = 0,
             .hasfullscreen = false,
         };
@@ -111,7 +120,7 @@ auto WindowCount::getActiveWorkspace(const std::string& monitorName) -> Workspac
 
 auto WindowCount::Workspace::parse(const Json::Value& value) -> WindowCount::Workspace {
   return Workspace{
-      .id = value["id"].asInt(),
+      .address = parseWorkspaceIdentity(value).value_or(WorkspaceIdentity{}).address,
       .windows = value["windows"].asInt(),
       .hasfullscreen = value["hasfullscreen"].asBool(),
   };
@@ -126,6 +135,8 @@ void WindowCount::queryActiveWorkspace() {
 }
 
 void WindowCount::onEvent(const std::string& ev) { dp.emit(); }
+
+void WindowCount::onReconnect() { dp.emit(); }
 
 void WindowCount::setClass(const std::string& classname, bool enable) {
   if (enable) {

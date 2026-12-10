@@ -4,6 +4,7 @@
 #include <gtkmm/label.h>
 #include <spdlog/spdlog.h>
 
+#include "util/css_class.hpp"
 #include "util/rewrite_string.hpp"
 #include "util/sanitize_str.hpp"
 
@@ -20,8 +21,6 @@ Window::Window(const std::string& id, const Bar& bar, const Json::Value& config)
   ipc->register_handler("view-app-id-changed", handler);
 
   ipc->register_handler("window-rules/get-focused-view", handler);
-
-  dp.emit();
 }
 
 Window::~Window() { ipc->unregister_handler(handler); }
@@ -34,8 +33,12 @@ auto Window::update() -> void {
 auto Window::update_icon_label() -> void {
   auto _ = ipc->lock_state();
 
-  const auto& output = ipc->get_outputs().at(bar_.output->name);
-  const auto& wset = ipc->get_wsets().at(output.wset_idx);
+  auto out_it = ipc->get_outputs().find(bar_.output->name);
+  if (out_it == ipc->get_outputs().end()) return;
+  const auto& output = out_it->second;
+  auto wset_it = ipc->get_wsets().find(output.wset_idx);
+  if (wset_it == ipc->get_wsets().end()) return;
+  const auto& wset = wset_it->second;
   const auto& views = ipc->get_views();
   auto ctx = bar_.window.get_style_context();
 
@@ -56,9 +59,11 @@ auto Window::update_icon_label() -> void {
     else
       ctx->add_class("solo");
 
-    // update window#waybar.<app_id>
-    ctx->remove_class(old_app_id_);
-    ctx->add_class(old_app_id_ = app_id);
+    // update window#waybar.<app_id>; old_app_id_ is only ever a class this module added
+    if (old_app_id_ != app_id) {
+      if (!old_app_id_.empty()) ctx->remove_class(old_app_id_);
+      old_app_id_ = waybar::util::add_app_id_class(ctx, app_id) ? app_id : "";
+    }
 
     // update window#waybar.empty
     ctx->remove_class("empty");

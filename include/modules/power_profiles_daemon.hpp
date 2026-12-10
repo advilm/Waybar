@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <sigc++/trackable.h>
 
 #include "ALabel.hpp"
 #include "giomm/dbusproxy.h"
@@ -9,12 +10,21 @@ namespace waybar::modules {
 
 struct Profile {
   std::string name;
+  // Legacy driver field, kept for backward compatibility with the
+  // `{driver}` format placeholder and with older power-profiles-daemon
+  // versions that only expose a single `Driver` DBus property.
   std::string driver;
+  std::string cpuDriver;
+  std::string platformDriver;
 
-  Profile(std::string n, std::string d) : name(std::move(n)), driver(std::move(d)) {}
+  Profile(std::string n, std::string d, std::string cd, std::string pd)
+      : name(std::move(n)),
+        driver(std::move(d)),
+        cpuDriver(std::move(cd)),
+        platformDriver(std::move(pd)) {}
 };
 
-class PowerProfilesDaemon : public ALabel {
+class PowerProfilesDaemon : public ALabel, public sigc::trackable {
  public:
   PowerProfilesDaemon(const std::string&, const Json::Value&);
   auto update() -> void override;
@@ -23,7 +33,7 @@ class PowerProfilesDaemon : public ALabel {
   void busConnectedCb(Glib::RefPtr<Gio::AsyncResult>& r);
   void getAllPropsCb(Glib::RefPtr<Gio::AsyncResult>& r);
   void setPropCb(Glib::RefPtr<Gio::AsyncResult>& r);
-  void populateInitState();
+  void populateInitState(const Glib::VariantContainerBase& getAllReply);
   bool handleToggle(GdkEventButton* const& e) override;
 
  private:

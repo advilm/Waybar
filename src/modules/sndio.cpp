@@ -98,11 +98,21 @@ Sndio::Sndio(const std::string& id, const Json::Value& config)
   };
 }
 
-Sndio::~Sndio() { sioctl_close(hdl_); }
+Sndio::~Sndio() {
+  // thread_ polls the handle and replaces it after a disconnect.
+  thread_.stop();
+  thread_.join();
+  // hdl_ is null from a lost connection until a reconnect succeeds.
+  if (hdl_ != nullptr) {
+    sioctl_close(hdl_);
+  }
+}
 
 auto Sndio::update() -> void {
   auto format = format_;
-  unsigned int vol = 100. * static_cast<double>(volume_) / static_cast<double>(maxval_);
+  unsigned int vol = (maxval_ > 0) ? static_cast<unsigned int>(100. * static_cast<double>(volume_) /
+                                                               static_cast<double>(maxval_))
+                                   : 0;
 
   if (volume_ == 0) {
     label_.get_style_context()->add_class("muted");
