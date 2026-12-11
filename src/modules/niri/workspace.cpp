@@ -29,6 +29,12 @@ Workspace::Workspace(const Json::Value& workspace_data, Workspaces& manager)
   box_.pack_start(label_, false, false, 0);
   box_.pack_start(taskbar_box_, false, false, 0);
 
+  // Keep workspace labels centered if the button has extra width.
+  box_.set_halign(Gtk::ALIGN_CENTER);
+  box_.set_valign(Gtk::ALIGN_CENTER);
+  label_.set_xalign(0.5F);
+  label_.set_justify(Gtk::JUSTIFY_CENTER);
+
   button_.set_relief(Gtk::RELIEF_NONE);
   button_.get_style_context()->add_class("niri-workspace");
 
